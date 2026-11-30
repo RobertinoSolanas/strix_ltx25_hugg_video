@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# ltx25 - LTX-2.5 video on the local GPU.  Needs nothing but python 3.10+.
+#
+#   ./ltx25 doctor                     what do I have, what is missing?
+#   ./ltx25 serve                      start the GPU engine (ComfyUI + ROCm flags)
+#   ./ltx25 gui                        browser front end on 127.0.0.1
+#   ./ltx25 i2v -i photo.jpg -p "…" -d 5
+set -euo pipefail
+# repo root = the directory holding the ltx25/ package (this script lives in bin/)
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+
+py="${LTX25_PYTHON:-}"
+if [[ -z "$py" ]]; then
+  for c in python3 python; do
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+      py="$c"; break
+    fi
+  done
+fi
+if [[ -z "$py" ]]; then
+  echo "ltx25: need python >= 3.10 on PATH (or set LTX25_PYTHON=/path/to/python)" >&2
+  exit 1
+fi
+
+export PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}"
+exec "$py" -m ltx25 "$@"

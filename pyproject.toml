@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ltx25"
+version = "1.0.0"
+description = "LTX-2.5 video generation on the local GPU (AMD/ROCm) via ComfyUI's native LTXV nodes"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+keywords = ["ltx-2.5", "video-generation", "comfyui", "rocm", "strix-halo", "diffusion"]
+# Intentionally dependency-free: stdlib only, so it runs on the stock system
+# python next to the ComfyUI install (whose own venv holds the model runtime).
+dependencies = []
+
+[project.scripts]
+ltx25 = "ltx25.cli:main"
+
+[project.urls]
+Model = "https://huggingface.co/Lightricks/LTX-2.5"
+
+[tool.setuptools]
+packages = ["ltx25"]
+
+[tool.setuptools.package-data]
+ltx25 = ["static/*.html"]

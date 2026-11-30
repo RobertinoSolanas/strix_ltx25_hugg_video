@@ -221,3 +221,18 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---------------------------------------------------------------------------
+# ltx25 app state (see README.md)
+# renders/        generated clips + .json sidecars + .strip.jpg contact sheets
+# .ltx25/         engine logs written by `ltx25 serve`, browser uploads
+# ---------------------------------------------------------------------------
+renders/
+.ltx25/
+*.mp4
+*.strip.jpg
+
+# editors / OS
+.vscode/
+.idea/
+.DS_Store
