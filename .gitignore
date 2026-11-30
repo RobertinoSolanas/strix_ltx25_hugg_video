@@ -224,20 +224,17 @@ __marimo__/
 
 # ---------------------------------------------------------------------------
 # ltx25 app state (see README.md)
-# renders/        generated clips + .json sidecars + .strip.jpg contact sheets
-# .ltx25/         engine logs written by `ltx25 serve`, browser uploads
+#   renders/   generated clips + .json sidecars + .strip.jpg contact sheets
+#   .ltx25/    engine logs written by `ltx25 serve`, images dropped in the browser
+# build/ dist/ *.egg-info/ are already covered by the Python template above
 # ---------------------------------------------------------------------------
 renders/
 .ltx25/
 *.mp4
 *.strip.jpg
+!tests/fixtures/*.mp4
 
 # editors / OS
 .vscode/
 .idea/
 .DS_Store
-
-# packaging artifacts
-*.egg-info/
-build/
-dist/
