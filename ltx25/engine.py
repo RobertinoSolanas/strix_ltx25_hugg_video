@@ -9,6 +9,8 @@ server is already up - `ensure()` reuses whatever answers on the port.
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import signal
 import subprocess
 import time
@@ -26,23 +28,66 @@ def client(url: str | None = None) -> Comfy:
     return Comfy(url or config.DEFAULT_HOST)
 
 
-def pid_on_port(url: str | None = None) -> int | None:
-    """PID of the ComfyUI bound to the engine port (best effort, no sudo needed)."""
-    u = url or config.DEFAULT_HOST
-    port = _port_of(u)
+def pids_on_port(url: str | None = None) -> list[int]:
+    """PIDs actually serving the engine port.
+
+    Matching the *listener* matters: a launch through a shell leaves a `bash -c`
+    wrapper whose command line also contains "main.py", and signalling that
+    wrapper leaves ComfyUI running and orphaned. Ask the kernel who holds the
+    socket, and only fall back to reading /proc command lines for python
+    processes that carry `main.py --port N` themselves.
+    """
+    port = _port_of(url or config.DEFAULT_HOST)
+    pids = _listener_pids_from_ss(port)
+    if pids:
+        return pids
+    return _comfy_pids_from_proc(port)
+
+
+def _listener_pids_from_ss(port: int) -> list[int]:
+    exe = shutil.which("ss")
+    if not exe:
+        return []
     try:
-        out = subprocess.run(["pgrep", "-f", f"main.py.*--port {port}"],
-                             capture_output=True, text=True, timeout=10).stdout
+        out = subprocess.run([exe, "-ltnp"], capture_output=True, text=True, timeout=10).stdout
     except Exception:
-        return None
-    for line in out.split():
-        try:
-            pid = int(line)
-        except ValueError:
+        return []
+    pids: list[int] = []
+    for line in out.splitlines():
+        if f":{port} " not in line and not line.rstrip().endswith(f":{port}"):
             continue
-        if pid != os.getpid():
-            return pid
-    return None
+        for m in re.finditer(r"pid=(\d+)", line):
+            pid = int(m.group(1))
+            if pid != os.getpid() and pid not in pids:
+                pids.append(pid)
+    return pids
+
+
+def _comfy_pids_from_proc(port: int) -> list[int]:
+    found: list[int] = []
+    needles = (f"--port {port}", f"--port={port}")
+    for entry in Path("/proc").glob("[0-9]*"):
+        try:
+            argv = Path(entry, "cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        argv = [a.decode("utf-8", "replace") for a in argv if a]
+        if not argv:
+            continue
+        runner = Path(argv[0]).name
+        if not (runner.startswith("python") or runner.startswith("comfy")):
+            continue                    # skips the bash -c launcher
+        if not any("main.py" in a for a in argv):
+            continue
+        joined = " ".join(argv)
+        if any(n in joined for n in needles) and int(entry.name) != os.getpid():
+            found.append(int(entry.name))
+    return found
+
+
+def pid_on_port(url: str | None = None) -> int | None:
+    pids = pids_on_port(url)
+    return pids[0] if pids else None
 
 
 def _port_of(url: str) -> int:
@@ -119,28 +164,29 @@ def wait_until_ready(c: Comfy, timeout: float) -> bool:
     return False
 
 
-def stop(url: str | None = None, patient: float = 15.0) -> bool:
-    pid = pid_on_port(url)
-    if not pid:
+def stop(url: str | None = None, patient: float = 20.0) -> bool:
+    """SIGINT every process serving the engine port, SIGKILL the stubborn ones."""
+    pids = pids_on_port(url)
+    if not pids:
         return False
-    try:
-        os.kill(pid, signal.SIGINT)
-    except ProcessLookupError:
-        return False
-    except PermissionError as e:
-        raise EngineError(f"cannot stop pid {pid}: {e}") from None
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGINT)
+        except ProcessLookupError:
+            continue
+        except PermissionError as e:
+            raise EngineError(f"cannot stop pid {pid}: {e}") from None
     start = time.time()
     while time.time() - start < patient:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
+        if not pids_on_port(url):
             return True
         time.sleep(0.5)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    return True
+    for pid in pids_on_port(url):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return not pids_on_port(url)
 
 
 def read_log(path: Path | None = None, n: int = 40) -> list[str]:

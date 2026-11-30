@@ -17,11 +17,20 @@ __version__ = "1.0.0"
 MODEL_SOURCE = "https://huggingface.co/Lightricks/LTX-2.5"
 
 from . import config, engine, graph, imageutil, modelzoo, specs, verify  # noqa: E402,F401
+from . import render as render_module  # noqa: F401  (keeps ltx25.render the *module*)
 from .comfy import Comfy, ComfyError  # noqa: E402,F401
-from .render import RenderError, render  # noqa: E402,F401
+from .render import RenderError, render as render_video  # noqa: E402,F401
+
+# Deliberate: the name `ltx25.render` stays the submodule, so the documented
+#   from ltx25 import render
+#   render.render(spec)
+# works. Binding the function to that name here would shadow the module and
+# break both `render.render(...)` and `from ltx25.render import ...` semantics.
+# The function is also available as `ltx25.render_video` and, of course,
+# `from ltx25.render import render`.
 
 __all__ = [
-    "Comfy", "ComfyError", "RenderError", "render",
-    "config", "engine", "graph", "imageutil", "modelzoo", "specs", "verify",
-    "__version__", "MODEL_SOURCE",
+    "Comfy", "ComfyError", "RenderError", "render_video",
+    "config", "engine", "graph", "imageutil", "modelzoo", "render",
+    "specs", "verify", "__version__", "MODEL_SOURCE",
 ]

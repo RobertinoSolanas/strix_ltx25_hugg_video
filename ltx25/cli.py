@@ -33,14 +33,19 @@ BANNER = "ltx25 - LTX-2.5 video on the local GPU"
 def _shared(p: argparse.ArgumentParser) -> None:
     p.add_argument("--host", default=config.DEFAULT_HOST,
                    help=f"engine URL (default {config.DEFAULT_HOST})")
+
+
+def _start_flag(p: argparse.ArgumentParser) -> None:
+    """Only render commands launch the engine; the rest just talk to it."""
     p.add_argument("--start", action="store_true", default=None,
-                   help="start ComfyUI if it is not already running")
+                   help="start the engine first if it is not running (this is the default)")
     p.add_argument("--no-start", action="store_false", dest="start",
                    help="fail instead of starting the engine")
 
 
 def _render_args(p: argparse.ArgumentParser) -> None:
     _shared(p)
+    _start_flag(p)
     src = p.add_mutually_exclusive_group()
     src.add_argument("-p", "--prompt", help="the shot description")
     src.add_argument("-f", "--prompt-file", help="read the prompt from a file (or - for stdin)")
@@ -49,7 +54,8 @@ def _render_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--preset", choices=list(specs.PRESETS), default="standard",
                    help="quality preset (default standard)")
     g = p.add_mutually_exclusive_group()
-    g.add_argument("--size", help="explicit WxH, e.g. 1280x720 (must be multiples of 32)")
+    g.add_argument("--size", help="explicit WxH, e.g. 1280x704 - multiples of 32, or of 64 "
+                                  "in two-stage mode (snapped if needed)")
     g.add_argument("--megapixels", type=float, default=None,
                    help="target pixel count, e.g. 0.3 / 0.9 / 1.5")
     p.add_argument("--aspect", default=None, help="aspect for --megapixels (16:9, 9:16, 1:1, …)")
@@ -144,6 +150,9 @@ def spec_from_args(a: argparse.Namespace, mode: str, image: str | None = None,
                       ("audio_vae", a.audio_vae), ("upscaler", a.upscaler)):
         if val:
             setattr(s, attr, val)
+    for label, path in (("first frame", image), ("last frame", last_frame)):
+        if path and not Path(path).expanduser().is_file():
+            raise ValueError(f"{mode} {label} not found: {path}")
     if a.size:
         s.extra["size_explicit"] = True
         moved = snap_to_grid(s)
@@ -160,7 +169,16 @@ def spec_from_args(a: argparse.Namespace, mode: str, image: str | None = None,
 
 def cmd_render(a: argparse.Namespace, mode: str, image: str | None = None,
                last_frame: str | None = None) -> int:
-    s = spec_from_args(a, mode, image, last_frame)
+    try:
+        s = spec_from_args(a, mode, image, last_frame)
+    except ValueError as e:
+        print(f"!! {e}", file=sys.stderr)
+        return 2
+    # a bad spec is the user's edit, not an environment failure: distinct exit code
+    problems = s.validate()
+    if problems:
+        print("!! " + "; ".join(problems), file=sys.stderr)
+        return 2
     if a.dry_run:
         try:
             g = graphmod.build(s, s.image, s.last_frame)
@@ -195,8 +213,16 @@ def cmd_render(a: argparse.Namespace, mode: str, image: str | None = None,
 
 
 def cmd_preview(a: argparse.Namespace) -> int:
-    s = spec_from_args(a, a.mode, getattr(a, "image", None), getattr(a, "last_frame", None))
-    g = graphmod.build(s, s.image, s.last_frame)
+    try:
+        s = spec_from_args(a, a.mode, getattr(a, "image", None), getattr(a, "last_frame", None))
+    except ValueError as e:
+        print(f"!! {e}", file=sys.stderr)
+        return 2
+    try:
+        g = graphmod.build(s, s.image, s.last_frame)
+    except graphmod.GraphError as e:
+        print(f"!! {e}", file=sys.stderr)
+        return 2
     print(graphmod.summary(g, s))
     print("\n--- API graph (POST /prompt body: {\"prompt\": <this>}) ---")
     print(json.dumps(g, indent=2))
@@ -257,9 +283,11 @@ def cmd_serve(a: argparse.Namespace) -> int:
         print(f"  home {config.comfy_dir()}\n  env  {config.ROCM_ENV}")
         eng.start(a.host, foreground=True)
         return 0
+    # `--comfy-arg=--highvram` and `serve -- --highvram` both work; a bare
+    # `--comfy-arg --highvram` cannot, argparse would eat the value
+    extra = list(a.comfy_arg or []) + list(a.comfy_extra or [])
     try:
-        c = eng.start(a.host, wait=a.wait,
-                      extra_args=a.comfy_arg or [],
+        c = eng.start(a.host, wait=a.wait, extra_args=extra,
                       log_file=Path(a.log) if a.log else None)
     except Exception as e:
         print(f"!! {e}", file=sys.stderr)
@@ -341,7 +369,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name, help_ in (("t2v", "text to video (with synchronised audio)"),
                         ("i2v", "image to video: animate a photo"),
                         ("flf2v", "first frame + last frame to video")):
-        sp = sub.add_parser(name, help=help_, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+        # defaults are spelled out in the help strings themselves
+        sp = sub.add_parser(name, help=help_)
         _render_args(sp)
         if name in ("i2v", "flf2v"):
             sp.add_argument("-i", "--image", required=True, help="first frame (jpg/png/webp)")
@@ -352,7 +381,7 @@ def build_parser() -> argparse.ArgumentParser:
                                                           getattr(a, "last_frame", None)))
 
     pv = sub.add_parser("preview", help="print the graph that would be submitted (no GPU)")
-    _render_args(pv)
+    _render_args(pv)          # same knobs as a real render; nothing is submitted
     pv.add_argument("--mode", choices=["t2v", "i2v", "flf2v"], default="t2v")
     pv.add_argument("-i", "--image")
     pv.add_argument("--last-frame")
@@ -377,7 +406,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--wait", type=float, default=240.0)
     s.add_argument("--log", help="write the engine log here")
     s.add_argument("--comfy-arg", action="append",
-                   help="extra flag for ComfyUI's main.py (repeatable)")
+                   help="extra flag for ComfyUI's main.py, e.g. --comfy-arg=--highvram "
+                        "(repeatable); everything after `--` is passed through too")
+    s.add_argument("comfy_extra", nargs="*",
+                   help=argparse.SUPPRESS)   # `serve -- --highvram` passthrough
     s.set_defaults(func=cmd_serve, stop=False, status=False, foreground=False, log=None)
 
     g = sub.add_parser("gallery", help="list finished clips and their settings")
@@ -397,6 +429,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     u = sub.add_parser("gui", help="local browser front end (renders stay on this machine)")
     _shared(u)
+    u.set_defaults(start=None)
     u.add_argument("--port", type=int, default=None,
                    help=f"front-end port (default {config.GUI_PORT}, or the next free one)")
     u.add_argument("--no-open", action="store_true", help="do not open a browser")

@@ -236,3 +236,8 @@ renders/
 .vscode/
 .idea/
 .DS_Store
+
+# packaging artifacts
+*.egg-info/
+build/
+dist/

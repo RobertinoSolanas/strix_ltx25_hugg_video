@@ -1,81 +1,346 @@
-# ltx25 — LTX-2.5 video studio for this machine
+# ltx25 — LTX-2.5 video generation on this machine
 
-Generate video (with synchronised audio) from **Lightricks LTX-2.5** on the local
-GPU, from the CLI or a local browser front end. No cloud, no queue service, no
-Python packages to install: the app is standard library only and drives the
-weights that are already on disk.
+A native app for generating **video with synchronised audio** from
+[Lightricks LTX-2.5](https://huggingface.co/Lightricks/LTX-2.5) on the **local
+GPU**, using the weights already installed on disk. No cloud, no account, no
+upload. Standard library only — **nothing to install**; it runs on the stock
+system Python (`pip install -e .` is optional, only to put `ltx25` on PATH).
+
+Everything below was run and verified on this box. Clips land in
+[`renders/`](renders/) (git-ignored) beside their metadata sidecar and contact
+sheet.
 
 ```
 prompt ─┐
-        ├─► graph builder ─► ComfyUI HTTP API ─► AMD GPU (ROCm) ─► .mp4 + .json + contact sheet
-photo ──┘                         ▲
-                          the weights already installed
+        ├─► graph builder ─► ComfyUI HTTP API ─► AMD GPU (ROCm) ─► .mp4 + .json + .strip.jpg
+photo ──┘                       ▲
+                     the LTX-2.5 weights already installed
 ```
 
-Model source: <https://huggingface.co/Lightricks/LTX-2.5> — the 22B distilled
-DiT, the Gemma 4 12B text encoder, the video/audio VAEs and the x2 latent
-upscaler. `ltx25 models` checks what is on disk against that repo's file list.
+**Contents** ·
+[Start here: the servers](#start-here-the-two-servers) ·
+[Quick start](#quick-start-recipes) ·
+[CLI reference](#cli-reference) ·
+[Browser app](#browser-app) ·
+[Python API](#python-api) ·
+[How it works](#how-it-works) ·
+[Presets & speed](#presets--measured-speed) ·
+[Weights](#weights) ·
+[Environment variables](#environment-variables) ·
+[Troubleshooting](#troubleshooting) ·
+[Development](#development)
 
 ---
 
-## Quick start
+## Start here: the two servers
+
+There are two processes, and both are optional to manage by hand:
+
+| server | what it is | default address | started by |
+|---|---|---|---|
+| **engine** | ComfyUI holding the 22B transformer in RAM | `http://127.0.0.1:8188` | `ltx25 serve` — or automatically by a render |
+| **front end** | the browser app | `http://127.0.0.1:8899` | `ltx25 gui` |
+
+### 1. Start the GPU engine
 
 ```bash
-./bin/ltx25 doctor                  # GPU, engine, weights — what is ready?
-./bin/ltx25 serve                   # start the GPU engine (ComfyUI + ROCm flags)
-./bin/ltx25 gui                     # local app in the browser (127.0.0.1)
+./bin/ltx25 serve                 # start it in the background and wait until ready
+./bin/ltx25 serve --status        # is it up? which pid, which ComfyUI, how much memory
+./bin/ltx25 serve --foreground    # run in this terminal (Ctrl-C stops it)
+./bin/ltx25 serve --log /tmp/comfyui.log     # choose the log file
+./bin/ltx25 serve --stop          # SIGINT the listener, SIGKILL if it ignores it
 
-# three seconds of video with sound
-./bin/ltx25 t2v -p "Slow push-in on a red fox shaking snow from its coat in a \
-birch forest at dawn; breath fog rises, crows flap off the branches" -d 3 -o fox.mp4
-
-# animate a photo
-./bin/ltx25 i2v -i photo.jpg -p "The camera drifts closer; steam curls upward, \
-soft café ambience" -d 5 --preset standard -o clip.mp4
+# pass extra flags to ComfyUI's main.py — two tokens, two forms (verified):
+./bin/ltx25 serve --comfy-arg=--preview-method --comfy-arg=none
+./bin/ltx25 serve -- --preview-method none
+# (a single `--comfy-arg --highvram` cannot work: argparse would consume the
+#  value as its own option — both forms above exist so you never hit that)
 ```
 
-Nothing is needed beyond Python ≥ 3.10 (`LTX25_PYTHON=/path/to/python` to choose
-one). `--dry-run` / `preview` prints the exact graph without touching the GPU.
+Ready state is verified by polling `/system_stats`, so `serve` returns only when
+the engine actually answers — measured **~6 s** on this machine:
+
+```
+engine ready on http://127.0.0.1:8188 (ComfyUI 0.46.0), pid 91953
+```
+
+Under the hood `serve` runs exactly this (paths discovered at runtime):
+
+```bash
+cd ~/Documents/development/comfyui_flu2_strix_halo/ComfyUI
+HSA_ENABLE_SDMA=0 HSA_XNACK=1 \
+  ../.comfyui/bin/python main.py --listen 127.0.0.1 --port 8188 \
+      --disable-smart-memory --use-ck-attention
+```
+
+Those two `HSA_` variables are **mandatory on a Strix Halo APU** (unified
+memory): `HSA_ENABLE_SDMA=0` prevents kernel hangs under GTT pressure,
+`HSA_XNACK=1` gives correct fault semantics for GTT pages. `--use-ck-attention`
+measured ~9 % faster than torch SDPA here with identical output. If you prefer
+to start ComfyUI yourself, that is fine — the app only needs something
+answering on the port.
+
+> **First render after a start is slow.** The engine answers in seconds, but the
+> first job has to page in ~20 GiB of transformer + ~14 GiB of text encoder from
+> NVMe. Measured: **68–77 s for the first render** after `serve`, then 30–39 s
+> per comparable clip, and 1.6 s for an identical repeat (ComfyUI caches).
+
+### 2. Start the browser app
+
+```bash
+./bin/ltx25 gui                   # prints the URL and opens a browser
+./bin/ltx25 gui --port 9000       # exact port (fails instead of silently moving)
+./bin/ltx25 gui --no-open         # server only
+./bin/ltx25 gui --host http://127.0.0.1:8188   # point at another engine
+```
+
+It stays in the foreground; **Ctrl-C stops the front end and never touches the
+engine.**
+
+From another machine, tunnel instead of exposing it:
+
+```bash
+ssh -L 8899:127.0.0.1:8899 <this-box>
+# then open http://localhost:8899 from your own machine
+```
+
+Both servers bind to `127.0.0.1` and have **no authentication** — ComfyUI's
+queue has none either, so anyone with LAN access could run jobs and read files.
+Keep them local.
+
+### 3. You usually don't need either command
+
+A render starts the engine on demand; the front end starts on demand. The
+minimum session is one command:
+
+```bash
+./bin/ltx25 gui
+# or
+./bin/ltx25 t2v -p "…" -d 5 -o out.mp4        # engine auto-starts
+./bin/ltx25 t2v -p "…" --no-start             # …or refuse if it isn't running
+```
+
+### 4. Optional: start the engine at login (systemd user unit)
+
+```ini
+# ~/.config/systemd/user/ltx25-engine.service
+[Unit]
+Description=LTX-2.5 ComfyUI engine
+After=network.target
+
+[Service]
+WorkingDirectory=%h/Documents/development/comfyui_flu2_strix_halo/ComfyUI
+Environment=HSA_ENABLE_SDMA=0
+Environment=HSA_XNACK=1
+ExecStart=%h/Documents/development/comfyui_flu2_strix_halo/.comfyui/bin/python main.py \
+    --listen 127.0.0.1 --port 8188 --disable-smart-memory --use-ck-attention
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```bash
+systemctl --user daemon-reload && systemctl --user enable --now ltx25-engine
+```
+
+### 5. Check everything at once
+
+```bash
+./bin/ltx25 doctor [--engine-log]
+```
+
+```
+hardware
+  GPU        : AMD Radeon 8060S Graphics (gfx1151)
+  RAM        : 51 / 123 GiB free
+  VRAM       : 0.5 GiB reported by rocm-smi
+  disk free  : 410 GiB at ~/Documents/development/comfyui_flu2_strix_halo/ComfyUI
+  note       : unified memory: the GPU budget is system RAM (123 GiB), not the
+               0.5 GiB carve-out rocm-smi reports
+
+engine
+  http://127.0.0.1:8188 is up (ComfyUI 0.46.0), pid 93443
+  install    : ~/…/comfyui_flu2_strix_halo/ComfyUI (found)
+  server py  : ~/…/comfyui_flu2_strix_halo/.comfyui/bin/python
+  ROCm env   : {'HSA_ENABLE_SDMA': '0', 'HSA_XNACK': '1'}
+
+weights
+ ok diffusion_models  ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors  20.0 GiB  comfy
+ …
+all required files present - nothing to download.
+```
 
 ---
 
-## Commands
+## Quick start recipes
 
-| command | what it does |
+```bash
+cd ~/Documents/development/pi/strix_ltx25_hugg_video
+
+# text → video, 5 s, with sound
+./bin/ltx25 t2v -p "Slow push-in on a red fox shaking snow from its coat in a birch \
+forest at dawn; breath fog rises, crows flap off the branches" -d 5 -o fox.mp4
+
+# photo → video (output size follows the photo's aspect ratio automatically)
+./bin/ltx25 i2v -i photo.jpg -p "The camera drifts closer; steam curls upward in the \
+warm window light, soft café ambience with cups clinking" -d 5 -o clip.mp4
+
+# first frame → last frame
+./bin/ltx25 flf2v -i start.jpg --last-frame end.jpg -p "Steady pan right; steam keeps rising" -d 4
+
+# portrait 9:16 at 0.4 MP, silent, one pass
+./bin/ltx25 t2v -p "…" --aspect 9:16 --megapixels 0.4 --no-audio --no-refine
+
+# fast idea check, then the good take
+./bin/ltx25 i2v -i photo.jpg -p "…" -d 3 --preset draft -o take1_draft.mp4
+./bin/ltx25 i2v -i photo.jpg -p "…" -d 5 --preset standard -o take2_good.mp4
+
+# inspect the exact node graph before spending GPU time
+./bin/ltx25 preview --mode i2v -i photo.jpg -p "…" -d 4 --preset standard | head -20
+./bin/ltx25 t2v -p "…" --dry-run                 # graph JSON too
+
+# prompt from a file or a pipe
+./bin/ltx25 t2v -f shot.txt -d 6 -o out.mp4
+echo "a slow aerial over coastal pines at dusk" | ./bin/ltx25 t2v -f - -d 4 -o out.mp4
+
+# seed sweep, pick the best
+for s in 11 22 33; do ./bin/ltx25 t2v -p "…" -d 3 --preset draft --seed $s -o sweep_$s.mp4; done
+
+# what have I made, with which settings?
+./bin/ltx25 gallery
+```
+
+Output goes to `renders/<timestamp>_<prompt-slug>_<WxH>_<frames>f.mp4`, plus:
+
+| file | contents |
 |---|---|
-| `doctor` | GPU/ROCm facts, engine status, weight inventory, paths |
-| `models` | every LTX-2.5 file: present / size / where, plus the `hf download` command for what is missing |
-| `serve` | start the engine (`--stop`, `--status`, `--foreground`, `--comfy-arg …`) |
-| `t2v` | text → video |
-| `i2v` | photo → video (output size follows the photo's aspect) |
-| `flf2v` | first frame + last frame → video |
-| `preview` | print the API graph and its digest, no GPU |
-| `gui` | browser front end on `127.0.0.1` |
-| `gallery` | recent clips with resolution, seed, GPU seconds |
-| `log` | tail the engine log |
-| `cancel` | interrupt the running job |
-
-Useful render flags (all three render commands share them):
-
-```
--d/--seconds  --preset draft|standard|quality  --megapixels 0.3  --aspect 9:16
---size 1280x704 (explicit)      --fps 24      --seed 42
---no-audio                      --no-refine   --refine-steps 1
---strength 0.7 (first frame)    --decode tiled|exact
---unet/--clip/--video-vae/--audio-vae/--upscaler  (any file in the model dirs)
---min-free-gib 32               --timeout 5400     --dry-run     --json
-```
-
-Exit codes: `0` rendered and passed the gate, `1` environment/request error,
-`2` bad spec, `3` finished but failed the gate.
+| `<name>.json` | full spec (prompt, seed, sizes, weights), prompt id, GPU seconds, ffprobe results |
+| `<name>.strip.jpg` | 4-frame contact sheet, for a one-glance reality check |
+| ComfyUI's own copy | `…/ComfyUI/output/ltx25/<timestamp>_<mode>_s<seed>_NNNNN_.mp4` |
 
 ---
 
-## What it builds, and why this shape
+## CLI reference
 
-The graph is the one ComfyUI ships as the **official LTX-2.5 template**
-(`video_ltx2_5_{t2v,i2v,flf2v}.json` → subgraph "… (LTX-2.5)"), expanded to
-native comfy-core nodes and rebuilt per request:
+```
+ltx25 <command> [options]        (or ./bin/ltx25, or `pip install -e .` → ltx25)
+```
+
+| command | purpose |
+|---|---|
+| `t2v` | text → video |
+| `i2v` | photo → video (`-i/--image` required) |
+| `flf2v` | first + last frame → video (`-i`, `--last-frame`) |
+| `preview` | print the graph digest and full API JSON; no GPU, no engine needed |
+| `doctor` | GPU/ROCm facts, engine status, weight inventory, paths |
+| `models` | every LTX-2.5 file on disk vs the HF repo's list; `--json` |
+| `serve` | engine lifecycle: default start, `--stop`, `--status`, `--foreground`, `--log`, `--comfy-arg=FLAG`, `serve -- <flags>`, `--wait` |
+| `gui` | browser front end; `--port`, `--no-open` |
+| `gallery` | recent clips with resolution, seed, GPU seconds; `--dir`, `--limit` |
+| `log` | tail the engine log; `-n/--lines`, `--file` |
+| `cancel` | interrupt the running job; `--clear-pending` drops queued ones |
+| `version` | version and resolved paths |
+
+### Render options (shared by `t2v`, `i2v`, `flf2v`, `preview`)
+
+| flag | default | meaning |
+|---|---|---|
+| `-p`, `--prompt` / `-f`, `--prompt-file` | — | the shot description (`-f -` reads stdin) |
+| `-i`, `--image` / `--last-frame` | — | conditioning images for `i2v` / `flf2v` (must exist, else exit 2) |
+| `-d`, `--seconds` | 5 | clip length; rounded to the nearest `8n+1` frames |
+| `--preset` | `standard` | `draft` · `standard` · `quality` |
+| `--megapixels` / `--aspect` | preset / `16:9` | size target (mutually exclusive with `--size`) |
+| `--size WxH` | — | explicit size; multiples of 32, or **64** in two-stage mode (snapped, with a note) |
+| `--fps` | 24 | 24/25/30/50 |
+| `--seed` | 42 | same seed + same settings ⇒ same clip |
+| `--negative` | `pc game, console game, …` | negative prompt |
+| `--cfg`, `--audio-cfg` | 1.0 / 1.0 | the distilled checkpoint is trained at CFG 1 |
+| `--sampler` | `euler_ancestral` | any ComfyUI sampler name |
+| `--refine-steps` | 3 (1 on draft) | stage-2 steps |
+| `--no-refine` | — | single pass, no x2 latent upscaler |
+| `--no-audio` | — | silent, skips the audio latents (a bit faster) |
+| `--strength` | 0.7 | first-frame conditioning, stage 1 (official) |
+| `--end-strength` | 1.0 | stage-2 re-anchor (official) |
+| `--img-compression` | 18 | `LTXVPreprocess` amount 0–100 (official 18) |
+| `--decode tiled\|exact` | `tiled` | tiled decode keeps memory bounded |
+| `--tile-size` | 512 | VAE decode tile |
+| `--unet`, `--clip`, `--video-vae`, `--audio-vae`, `--upscaler` | auto-picked | any file name in the model dirs (see `models`) |
+| `-o`, `--out` | `renders/…` | output path |
+| `--min-free-gib` | 16 | refuse to start with less free RAM (0 disables) |
+| `--timeout` | 5400 | give up after N seconds |
+| `--dry-run` | — | build the graph, touch no GPU |
+| `--json` | — | machine-readable `RESULT {…}` line |
+| `--quiet` | — | errors and final summary only |
+| `--no-strip` | — | skip the contact sheet |
+| `--host` | `http://127.0.0.1:8188` | engine URL |
+| `--start` / `--no-start` | start allowed | auto-launch the engine or refuse |
+
+### Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | rendered and passed the gate |
+| 1 | environment or request error (engine down, weights missing, graph rejected) |
+| 2 | bad input (empty prompt, size/length not renderable, image file not found) |
+| 3 | finished but failed the gate (wrong length, missing audio, unreadable file) |
+
+---
+
+## Browser app
+
+`./bin/ltx25 gui` — a single page, no build step, no CDN, nothing leaves the machine:
+
+* **mode tabs** Text→Video / Photo→Video / First+Last, with drag-and-drop image
+  upload and a preview of what was accepted
+* **prompt**, duration slider (1–20 s), preset, aspect, fps, seed (+ dice),
+  a live *quality check* showing exactly what will be rendered
+  (`1280×704 · 121f · 5.00s · stage1 640×352`)
+* **synchronised audio** and **two-stage refine** switches; **Advanced** holds the
+  negative prompt, conditioning strength, refine steps and decode mode
+* **live progress** from the engine's websocket (`step 4/8`, stage transitions) with
+  elapsed time, an engine log panel, and a **Cancel GPU job** button
+* **status pills** — engine version, RAM, disk, weight inventory — refreshed continuously
+* **player + gallery** of recent clips with their contact sheets and settings
+
+The front end proxies every engine call, so the browser never talks to ComfyUI
+directly and no CORS/token setup is involved.
+
+---
+
+## Python API
+
+```python
+from ltx25 import specs, render
+
+spec = specs.build("standard", seconds=5, megapixels=0.6,
+                   prompt="waves roll under a grey sky, gulls circle, spray hisses")
+spec.audio = True
+result = render.render(spec, progress=print)          # starts the engine if needed
+# `ltx25.render` is deliberately the *module*; the same function is also
+# reachable as ltx25.render_video(...) — pinned by tests/test_api.py
+
+print(result.path, result.ok)
+print(result.probe.describe())   # 1024x576 121f 24fps 5.04s v=h264 a=aac 2.1 MiB
+print(result.meta["gpu_seconds"], result.meta["comfy_output"])
+```
+
+Other entry points, all importable:
+
+| module | use |
+|---|---|
+| `specs` | `build()`, `normalize_frames()`, `resolution_for()`, `stage2_sigmas()`, `PRESETS`, `RenderSpec.validate()` |
+| `graph` | `build(spec)`, `summary()`, `check_types(graph, object_info)` |
+| `comfy` | `Comfy(url)`: `.submit()`, `.wait()`, `.upload_image()`, `.queue_state()`, `.interrupt()`, `.model_names()` |
+| `engine` | `start()`, `stop()`, `status()`, `ensure()`, `pids_on_port()`, `read_log()` |
+| `modelzoo` | `inventory()`, `resolve_names()`, `missing_required()`, `download_command()`, `report()` |
+| `verify` | `ffprobe()`, `contact_sheet()` |
+
+---
+
+## How it works
+
+### The pipeline
 
 ```
 stage 1 · half resolution · fixed 8-step distilled schedule
@@ -98,182 +363,216 @@ decode
 ```
 
 `flf2v` follows its own official template: one full-resolution pass with
-`LTXVAddGuide` at `frame_idx 0` and `-1`, then `LTXVCropGuides` before decode.
+`LTXVAddGuide` at `frame_idx 0` and `-1` chained, then `LTXVCropGuides` before
+decode (the guide frames are conditioning, not output — their LATENT is slot 2).
 
-Decisions worth knowing:
+### Where the design comes from
 
-* **Why not the `LtxApi25*` blueprint node** in ComfyUI's `api_ltx2_5_*.json`
+* **Model card** — <https://huggingface.co/Lightricks/LTX-2.5> (gated; fetch it
+  with an authenticated `hf` token). Source of the hard constraints, the
+  distilled 8-step/CFG-1 recipe, the two-stage structure and the file manifest
+  encoded in `ltx25/modelzoo.py`.
+* **ComfyUI's official LTX-2.5 templates** — `video_ltx2_5_{t2v,i2v,flf2v}.json`
+  in the `comfyui_workflow_templates_json` package. Their subgraphs are the
+  reference topology: sigma strings, `euler_ancestral`, DualCFG (1, 1),
+  `img_compression` 18, i2v strengths 0.7 → 1.0, tiled decode 512/64/64/16.
+
+### Decisions worth knowing
+
+* **Why ComfyUI rather than `ltx-pipelines`** (the Python route in the model
+  card): on this ROCm/gfx1151 machine the pip route sets up fine and then
+  segfaults during generation, and Lightricks state AMD/ROCm is not planned.
+  Driving the *same* weights through ComfyUI's native LTXV nodes works, so this
+  app is a ComfyUI driver.
+* **Why not the `LtxApi25*` blueprint node** used by ComfyUI's `api_ltx2_5_*.json`
   templates: it is a subgraph wrapper, and `POST /prompt` on it dies with
   `Ltx25ImageToVideoNode.execute() missing 1 required positional argument: 'model'`.
-* **Why the int8 files by default** (`*-comfy-int8-convrot`): the bf16 DiT is
-  39 GiB and the bf16 encoder 25 GiB, which on a 128 GiB unified-memory APU
-  leaves too little for a 720p decode. `--unet` / `--clip` switch to bf16 if you want.
-* **`--min-free-gib 16`** is calibrated on a *warm* engine: with the int8 weights
-  resident the machine sits around 26–31 GiB available and renders fine, so a
-  larger guard would refuse perfectly good work. It is there to stop a render
-  when something else has already eaten the box, not to budget the model.
+  The graph is therefore expanded and rebuilt per request.
+* **Why int8 files by default** (`*-comfy-int8-convrot`): bf16 is 39 GiB (DiT) +
+  25 GiB (encoder), which on 128 GiB unified memory leaves too little for a
+  720p decode. `--unet` / `--clip` switch to bf16 if you want it.
 * **Why sizes snap to a 64 px grid** in two-stage mode: stage 1 samples at half
   size and the upscaler doubles it, so only multiples of 64 come out at the size
-  that is reported. 32-px sizes like the template's `1280x736` really render as
-  704 high.
-* **Slot types are checked locally** (`graph.check_types`) against the engine's
-  `/object_info` before submitting, so a wrong slot index becomes a readable
-  error instead of a 400 from the queue.
+  that gets reported. The template's 32-px sizes (e.g. `1280x736`) actually
+  render 704 high — this app refuses to lie about output size.
+* **Edges are type-checked locally** (`graph.check_types`) against the engine's
+  `/object_info` before submission, so a wrong slot index becomes a readable
+  error instead of an opaque HTTP 400.
+* **Every render is gated, not trusted**: `ffprobe` verifies container,
+  resolution, frame count, duration and the audio stream, and a 4-frame contact
+  sheet is written next to the clip — a zero exit code does not prove the
+  requested action is in the video.
+* **`--min-free-gib 16`** is calibrated on a *warm* engine: with int8 weights
+  resident the machine sits around 26–32 GiB available and renders fine, so a
+  larger guard would block good work. It exists to stop a render when something
+  else has already eaten the box.
 
-Model-card constraints the app enforces (`ltx25/specs.py`):
+### Model constraints enforced in `ltx25/specs.py`
 
-* frames must satisfy `frames % 8 == 1` — durations are converted as
-  `seconds × fps → nearest 8n + 1`
-* width/height divisible by 32 (64 in two-stage mode)
-* distilled checkpoint: 8-step schedule, `video_cfg = audio_cfg = 1.0`
-
----
-
-## Presets
-
-| preset | target | stage-1 / stage-2 | refine steps | notes |
-|---|---|---|---|---|
-| `draft` | ~0.3 MP (e.g. 704×384) | 352×192 → 704×384 | 1 | idea check |
-| `standard` | ~0.9 MP (1280×704) | 640×352 → 1280×704 | 3 | the official shape |
-| `quality` | ~1.5 MP (1600×896) | 800×448 | 3 | slow; keep the machine quiet |
-
-Measured on this box (Ryzen AI Max / Radeon 8060S, gfx1151, 128 GiB unified,
-ROCm 7.2.4, ComfyUI 0.46, int8 weights, audio on):
-
-| render | size · frames | GPU time |
+| rule | source | how it is applied |
 |---|---|---|
-| `t2v -d 2 --preset draft` (two-stage, audio) | 704×384 · 49 | ~35 s cold, 1.6 s when ComfyUI caches the identical graph |
-| `t2v -d 2 --preset draft`, new seed | 704×384 · 49 | 39 s |
-| `t2v -d 1 --no-audio --no-refine` | 704×384 · 25 | 30 s |
-| `i2v -d 3 --preset draft` | 448×640 · 73 | 82 s |
-| `flf2v -d 3 --preset draft` | 416×640 · 73 | 64 s |
-| `flf2v -d 4 --preset standard` (single full-res pass) | 768×1152 · 97 | 220 s (~19 s/step) |
-| first model load (20 GiB DiT + 14 GiB encoder) | — | ~40 s, then resident |
-
-All four graph shapes (two-stage + audio, single stage, silent, guided) were
-run end to end on this machine; the clips are in `renders/` with their sidecars.
-
-Every render is gated, not trusted: `ffprobe` checks the container, resolution,
-frame count, duration and the audio stream, and a 4-frame contact sheet is
-written next to the clip (`<name>.strip.jpg`) because a zero exit code does not
-prove the requested action happened.
+| `frames % 8 == 1` | model card | durations become the nearest `8n+1` frames; `preview` shows the result |
+| width/height `% 32` | model card | validated; `--size` is snapped with a printed note |
+| width/height `% 64` in two-stage | consequence of the x2 upscaler | validated, so reported size == real size |
+| distilled: 8 steps, CFG 1 | model card | fixed stage-1 sigma schedule, `cfg = audio_cfg = 1.0` |
 
 ---
 
-## The local front end
+## Presets & measured speed
 
-```bash
-./bin/ltx25 gui            # prints the URL and opens a browser
-```
+| preset | target | stage 1 → stage 2 | refine steps | decode |
+|---|---|---|---|---|
+| `draft` | ~0.3 MP (e.g. 704×384) | 352×192 → 704×384 | 1 | tiled 512, temporal 32 |
+| `standard` | ~0.9 MP (1280×704) | 640×352 → 1280×704 | 3 | tiled 512, temporal 64 |
+| `quality` | ~1.5 MP (1600×896) | 800×448 → 1600×896 | 3 | tiled 512, temporal 32 |
 
-Mode tabs (text / photo / first+last), prompt, duration slider, preset, aspect,
-seed, audio and refine switches, advanced block (negative prompt, conditioning
-strength, refine steps, decode), live step progress from the engine's websocket,
-a video player with the run's metadata, and a gallery of recent clips.
+Measured on this machine — Ryzen AI Max / Radeon 8060S (`gfx1151`), 128 GiB
+unified, ROCm 7.2.4, ComfyUI 0.46.0, int8 weights, audio on:
 
-It binds to `127.0.0.1` only and has no authentication — the ComfyUI queue has
-none either, so keep both off the LAN.
+| render | output | GPU time |
+|---|---|---|
+| **first render after `serve`** (weights load) | 704×384 · 49f | **77 s** |
+| `t2v -d 2 --preset draft`, fresh seed | 704×384 · 49f | 39 s |
+| `t2v -d 1 --no-audio --no-refine` | 704×384 · 25f, no audio stream | 30 s |
+| identical repeat (ComfyUI caches everything) | 704×384 · 49f | 1.6 s |
+| `i2v -d 3 --preset draft` | 448×640 · 73f | 82 s |
+| `flf2v -d 3 --preset draft` | 416×640 · 73f | 64 s |
+| `flf2v -d 4 --preset standard` (one full-res pass) | 768×1152 · 97f | 220 s (~19 s/step) |
+| render submitted from the browser app | 704×384 · 49f | 39 s |
 
----
-
-## Python API
-
-```python
-from ltx25 import specs, render
-
-spec = specs.build("standard", prompt="waves roll under a grey sky, gulls circle",
-                   seconds=5, megapixels=0.6)
-spec.audio = True
-result = render.render(spec, progress=print, out=None)
-
-print(result.path, result.ok)
-print(result.probe.describe())        # 1024x576 121f 24fps 5.04s v=h264 a=aac …
-```
-
-Other entry points: `engine.start/stop/status`, `modelzoo.inventory()`,
-`graph.build(spec)`, `graph.summary(...)`, `Comfy(host).submit/wait`.
+Rough model: ~1 s per stage-1 step at 0.3 MP, ~19 s per step for a
+full-resolution pass near 0.9 MP; `standard` at 5 s of 16:9 video lands in the
+low single-digit minutes. Add 40–70 s once per engine start for weight loading.
 
 ---
 
 ## Weights
 
-`ltx25 models` prints this table live and offers the exact download command.
-Files go into the ComfyUI tree (`models/<folder>/`), matching the HF repo layout:
+`ltx25 models` compares what is on disk against the official file list and
+prints the download command for anything absent. Files go into the ComfyUI tree
+(`models/<folder>/`), mirroring the HF repo layout:
 
 | component | file | size |
 |---|---|---|
-| transformer (default) | `diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors` | 21 GB |
-| transformer (bf16) | `diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors` | 40 GB |
-| text encoder | `text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors` | 15 GB |
+| transformer (default here) | `diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors` | 21 GB |
+| transformer bf16 | `diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors` | 40 GB |
+| text encoder (default) | `text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors` | 15 GB |
+| text encoder bf16 | `text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors` | 25 GB |
 | video VAE | `vae/ltx-2.5-video-vae-bf16.safetensors` | 1.4 GB |
 | audio VAE | `vae/ltx-2.5-audio-vae-bf16.safetensors` | 0.3 GB |
-| x2 latent upscaler | `latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors` | 1 GB |
+| x2 latent upscaler (two-stage) | `latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors` | 1 GB |
 | duration head (optional) | `model_patches/ltx-2.5-duration-head-bf16.safetensors` | 3.8 MB |
 
-The repo is gated: accept the LTX-2.x terms on the model page and run
-`hf auth login` before downloading. `--*-int8-convrot` files are **ComfyUI-only**
-by the model card — this app is a ComfyUI driver, so that is the right pack here.
+The repository is **gated**: accept the LTX-2.x terms on the model page, then
 
-Paths are discovered, not hard-coded; override with
-`LTX25_COMFY_HOME`, `LTX25_COMFY_PYTHON`, `LTX25_HOST`, `LTX25_OUTPUT_DIR`.
+```bash
+hf auth login
+hf download Lightricks/LTX-2.5 \
+  diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors \
+  text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors \
+  vae/ltx-2.5-video-vae-bf16.safetensors \
+  vae/ltx-2.5-audio-vae-bf16.safetensors \
+  latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors \
+  --local-dir <COMFY_HOME>/ComfyUI/models
+```
+
+`*-comfy-int8-convrot` files are **ComfyUI-only** per the model card — which is
+exactly what this app is. Discovery order for existing files: ComfyUI's `models/`
+tree, `~/Documents/development/ltx2-models`, `~/Downloads`, then the
+Hugging Face hub cache.
 
 ---
 
-## Environment notes (AMD / gfx1151)
+## Environment variables
 
-The engine is launched with what a Strix Halo APU needs, set in `ltx25/config.py`:
+| variable | effect |
+|---|---|
+| `LTX25_PYTHON` | interpreter for the launcher (needs Python ≥ 3.10) |
+| `LTX25_COMFY_HOME` (or `COMFY_HOME`) | directory containing `ComfyUI/main.py` |
+| `LTX25_COMFY_PYTHON` | interpreter used to run the **engine** (its venv has the model runtime) |
+| `LTX25_HOST` | engine URL (default `http://127.0.0.1:8188`) |
+| `LTX25_GUI_PORT` | front-end port (default 8899) |
+| `LTX25_OUTPUT_DIR` | where clips land (default `<repo>/renders`) |
+| `LTX25_CONNECT_TIMEOUT` | engine liveness timeout (default 4 s) |
+| `HSA_ENABLE_SDMA`, `HSA_XNACK` | set by the app for the engine; see [servers](#1-start-the-gpu-engine) |
 
-```
-HSA_ENABLE_SDMA=0   # kernel-hang guard under GTT pressure on unified memory
-HSA_XNACK=1         # correct fault semantics for GTT pages
-ComfyUI: --disable-smart-memory --use-ck-attention
-```
+State that the app writes: `renders/` (clips + sidecars), `.ltx25/logs/`
+(engine logs when started by `serve`), `.ltx25/uploads/` (images dropped in the
+browser). All git-ignored.
 
-* **The `ltx-pipelines` / PyTorch route from the model card does not work on
-  this GPU** (see the `ltx2-python-rocm` notes: ROCm setup succeeds, generation
-  segfaults, and the maintainer states AMD/ROCm is not planned). Driving the
-  same weights through ComfyUI's native LTXV nodes is the working local path.
-* Sizes that need more than ~40 GiB of headroom are better run after closing
-  other GPU services; `--min-free-gib` refuses to start a render when RAM is
-  already tight.
-* Long first step: loading a 21 GiB transformer from NVMe takes tens of seconds.
+---
 
 ## Troubleshooting
 
-| symptom | cause / fix |
+| symptom | cause and fix |
 |---|---|
-| `no engine answering on http://127.0.0.1:8188` | `ltx25 serve`, or `--start` on a render command |
-| `graph rejected … Invalid image file: x.jpg` | the file must live in ComfyUI's `input/`; `ltx25` uploads it (`input/ltx25/…`) and references it with its subfolder |
-| `width 1280 is not a multiple of 64` | two-stage doubles a half-size pass; use `--size 1280x704`, another 64-px size, or `--no-refine` |
-| `graph does not type-check against this engine` | ComfyUI is older than the graph expects — update to ≥ 0.46 and restart the engine |
-| render is silent | `--no-audio` was used, or the audio VAE is missing (`ltx25 models`) |
-| clip is shorter than asked | durations round to `8n+1` frames; `preview` shows the exact frame count |
-| `flf2v` barely moves | measured here: a 12 % crop shift between the two frames produced a *gentle* drift, not a full pan, and small objects (the toast) mutated a little. Keep the pair close, prefer `--preset standard`, and expect interpolation rather than a choreographed camera move |
-| engine died mid-render | `ltx25 log --engine-log`, then `ltx25 serve` again |
+| `no engine answering on http://127.0.0.1:8188` | `./bin/ltx25 serve`; or allow auto-start (default) and it launches itself |
+| `serve --status` says `up: false` but a ComfyUI window exists | different port — `./bin/ltx25 serve --host http://127.0.0.1:<port>` |
+| `cannot listen on 127.0.0.1:8899` | something holds the port: `ss -ltnp \| grep 8899`, or drop `--port` |
+| `these required LTX-2.5 files are not on disk` | run the printed `hf download` (repo is gated → `hf auth login` first), or point `LTX25_COMFY_HOME` at the right tree |
+| `graph rejected … Invalid image file: x.jpg` | the file must be inside ComfyUI's `input/`; the app uploads it to `input/ltx25/` and references it with its subfolder — this error usually means a stale/renamed file |
+| `width 1280 is not a multiple of 64 …` | two-stage doubles a half-size pass: use a 64-px size (`1280x704`), or `--no-refine` |
+| `graph does not type-check against this engine` | ComfyUI is older than the graph expects: update to ≥ 0.46 and restart the engine |
+| `this ComfyUI … lacks nodes this graph needs` | same: update ComfyUI |
+| only renderable at tiny sizes | another GPU service holds RAM: `ltx25 doctor`, close it, or lower `--megapixels` |
+| `only N GiB RAM available, refusing to start` | the guard is working; close GPU work, or `--min-free-gib 0` if you accept the risk |
+| clip is silent | `--no-audio`, or the audio VAE is missing (`models`), or the gate flagged it (`finished but the gate did not pass`) |
+| clip is shorter than requested | durations round to `8n+1` frames; `preview` shows the exact frame count and duration |
+| `flf2v` barely moves | measured here: a 12 % crop shift produced a *gentle* drift and slight mutation of small objects. Keep the frame pair close, use `--preset standard`, expect interpolation rather than a choreographed camera move |
+| face/detail soft in `draft` | expected: draft is 0.3 MP with one refine step. Re-render `--preset standard` with the same seed |
+| engine died mid-render | `./bin/ltx25 doctor --engine-log` or `./bin/ltx25 log -n 100`, then `./bin/ltx25 serve` |
+| want to stop the current job | `./bin/ltx25 cancel` (or the button in the app); `--clear-pending` for the queue |
+| first step takes minutes | normal for the first job after a start: the transformer is being paged in from NVMe |
 
-## Layout
+Reading a failure: engine-side detail is in the log —
+`./bin/ltx25 log -n 80` shows the ComfyUI traceback, and the CLI prints the
+engine's own validation message verbatim.
+
+---
+
+## Development
+
+```bash
+python3 -m unittest discover -s tests        # 54 tests, no third-party deps
+./bin/ltx25 preview -p "…" --dry-run         # graph digest + JSON to stdout
+pip install -e .                             # optional: `ltx25` on PATH (verified)
+```
 
 ```
-bin/ltx25              launcher (python3 -m ltx25 with PYTHONPATH set)
-ltx25/cli.py           command line
-ltx25/specs.py         model-card constraints, presets, sigma schedules
-ltx25/graph.py         official LTX-2.5 topology → ComfyUI API format + type checker
-ltx25/comfy.py         HTTP client, step progress (stdlib websocket), upload
-ltx25/engine.py        engine lifecycle (start/stop/status) with ROCm env
-ltx25/render.py        orchestration: preflight → submit → wait → fetch → gate
-ltx25/verify.py        ffprobe gate + contact sheet
-ltx25/modelzoo.py      HF file manifest and local inventory
-ltx25/webapp.py        local browser front end (stdlib http.server)
-ltx25/static/index.html
-tests/                 48 unittest cases (no third-party deps)
-renders/               output clips, sidecar .json and .strip.jpg
+bin/ltx25                launcher (sets PYTHONPATH, execs python -m ltx25)
+ltx25/cli.py             command line and argument surface
+ltx25/config.py          paths, engine address, ROCm env, hardware probing
+ltx25/specs.py           model-card constraints, presets, sigma schedules, RenderSpec
+ltx25/graph.py           official topology → ComfyUI API format + /object_info type check
+ltx25/comfy.py           HTTP client, step progress via a stdlib websocket, uploads
+ltx25/engine.py          engine lifecycle (start/stop/status), ROCm env, listener PIDs
+ltx25/render.py          orchestration: preflight → upload → submit → wait → fetch → gate
+ltx25/verify.py          ffprobe gate + contact sheet
+ltx25/modelzoo.py        HF manifest, local inventory, download command
+ltx25/imageutil.py       PNG/JPEG/WebP/BMP size probing without Pillow
+ltx25/webapp.py          browser front end (stdlib http.server, job threads)
+ltx25/static/index.html  the page itself
+tests/                   specs, graph topology, public API surface, image parsing, multipart
 ```
 
-Run the tests: `python3 -m unittest discover -s tests`
+Conventions: stdlib only (adding a dependency needs a good reason); every node
+name and slot in `graph.py` must come from ComfyUI's own templates or
+`/object_info`, never from memory; user-visible failures name the file, port or
+setting that caused them.
 
-## License & responsible use
+---
 
-The model weights are under the **LTX-2.x Community License Agreement**
-(linked from the model card) — check it before publishing commercial work.
-This code is MIT. LTX-2.5 is a generative model: it can produce plausible but
-false content, and audio is generated too — label synthetic video accordingly.
+## Limitations, license, responsible use
+
+* The **app** is MIT (`LICENSE`). The **weights** are Lightricks'
+  **LTX-2.x Community License Agreement** — check it before publishing
+  commercial work, and note it differs from an Apache-style grant.
+* `flf2v` is the weakest path in practice (see the troubleshooting row);
+  `t2v`/`i2v` two-stage is the recommended route.
+* The `ltx-pipelines` and Diffusers paths in the model card are not used here
+  and do not work on this GPU stack; only the ComfyUI-native route is supported.
+* The browser front end and the engine have **no authentication** — local
+  bindings only.
+* LTX-2.5 is a generative model: it produces plausible but fictional video
+  **and audio**. Label synthetic media, do not present it as documentary
+  footage, and do not use it to misrepresent real people or events.
