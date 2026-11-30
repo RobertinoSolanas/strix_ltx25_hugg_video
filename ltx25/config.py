@@ -22,6 +22,10 @@ APP_NAME = "ltx25"
 HOME = Path.home()
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+# Problems found while resolving the environment (e.g. a typo'd LTX25_COMFY_HOME).
+# Surfaced by `doctor` and printed once by render commands.
+ENV_NOTES: list[str] = []
+
 
 def _env_path(*names: str) -> Path | None:
     for n in names:
@@ -34,10 +38,29 @@ def _env_path(*names: str) -> Path | None:
 
 
 def comfy_home() -> Path:
-    """Root of the ComfyUI install that owns the already-downloaded LTX-2.5 weights."""
-    p = _env_path("LTX25_COMFY_HOME", "COMFY_HOME")
-    if p:
-        return p.resolve()
+    """Root of the ComfyUI install that owns the already-downloaded LTX-2.5 weights.
+
+    The root is the directory *containing* `ComfyUI/main.py`. Both obvious ways
+    of pointing at it are accepted, because guessing which one a person meant is
+    a needless footgun:
+
+        LTX25_COMFY_HOME=~/src/comfyui_home            # the root
+        LTX25_COMFY_HOME=~/src/comfyui_home/ComfyUI    # the checkout itself
+    """
+    for name in ("LTX25_COMFY_HOME", "COMFY_HOME"):
+        v = os.environ.get(name)
+        if not v:
+            continue
+        p = Path(v).expanduser()
+        if (p / "main.py").is_file():                 # given the checkout itself
+            return p.parent.resolve()
+        if (p / "ComfyUI" / "main.py").is_file():     # given the root
+            return p.resolve()
+        # set but unusable: remember it so the CLI can say so instead of quietly
+        # rendering against a tree the user did not ask for
+        note = f"{name}={v} ignored - no ComfyUI/main.py found there"
+        if note not in ENV_NOTES:
+            ENV_NOTES.append(note)
     candidates = [
         HOME / "Documents/development/comfyui_flu2_strix_halo",
     ]

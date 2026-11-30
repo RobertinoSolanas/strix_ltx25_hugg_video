@@ -169,6 +169,7 @@ def spec_from_args(a: argparse.Namespace, mode: str, image: str | None = None,
 
 def cmd_render(a: argparse.Namespace, mode: str, image: str | None = None,
                last_frame: str | None = None) -> int:
+    _env_notes()
     try:
         s = spec_from_args(a, mode, image, last_frame)
     except ValueError as e:
@@ -229,6 +230,12 @@ def cmd_preview(a: argparse.Namespace) -> int:
     return 0
 
 
+def _env_notes() -> None:
+    """Warn about unusable environment settings before doing work with them."""
+    for note in config.ENV_NOTES:
+        print(f"!! config: {note}", file=sys.stderr)
+
+
 def cmd_doctor(a: argparse.Namespace) -> int:
     hw = config.hardware()
     print(BANNER)
@@ -258,6 +265,8 @@ def cmd_doctor(a: argparse.Namespace) -> int:
     print(f"\nweights")
     print(modelzoo.report(url=a.host if st["up"] else None))
     print(f"\nmisc")
+    for note in config.ENV_NOTES:
+        print(f"  !! {note}")
     print(f"  outputs    : {config.output_dir()}")
     print(f"  logs       : {config.log_dir()}")
     print(f"  ffmpeg     : {'yes' if shutil.which('ffmpeg') else 'MISSING (contact sheets off)'}")

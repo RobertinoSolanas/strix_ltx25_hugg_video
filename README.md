@@ -17,8 +17,55 @@ photo ──┘                       ▲
                      the LTX-2.5 weights already installed
 ```
 
+## Start here — the short version
+
+```bash
+# check what this machine has (GPU, weights, engine, paths)
+./bin/ltx25 doctor
+
+# 1. start the GPU engine  ->  ComfyUI on http://127.0.0.1:8188
+./bin/ltx25 serve
+./bin/ltx25 serve --status        # up? pid? which ComfyUI? how much memory?
+./bin/ltx25 serve --stop          # stop it again
+
+# 2. open the app in your browser  ->  http://127.0.0.1:8899
+./bin/ltx25 gui
+
+# ...or skip the GUI: a render starts the engine on its own
+./bin/ltx25 t2v -p "Slow push-in on a red fox shaking snow from its coat in a birch \
+forest at dawn; breath fog rises, crows flap off the branches" -d 5 -o fox.mp4
+```
+
+Nothing else is needed: no install step, no account, no network (the only
+internet use is downloading weights). Full details for both servers —
+foreground mode, logs, extra ComfyUI flags, systemd autostart, remote access —
+are in [Start here: the two servers](#start-here-the-two-servers).
+
+### First run on a fresh checkout
+
+1. **Python ≥ 3.10** and nothing else: `python3 --version`. No venv, no `pip install`.
+2. **Point at the ComfyUI tree if it is not the usual place.** `doctor` prints
+   which tree it found. To choose another, either form works — the folder that
+   holds `main.py`, or its parent:
+
+   ```bash
+   export LTX25_COMFY_HOME=~/src/comfyui_home/ComfyUI   # the checkout itself
+   export LTX25_COMFY_HOME=~/src/comfyui_home          # ...or the root above it
+   ```
+
+   A path that contains no ComfyUI is not silently ignored: `doctor` and every
+   render print `!! config: LTX25_COMFY_HOME=… ignored`.
+3. **Weights.** If `doctor` (or `models`) reports missing files, it prints the
+   exact `hf download …` command — the repo is gated, so accept the LTX-2.x terms
+   on the model page and `hf auth login` first. See [Weights](#weights).
+4. **Start the engine:** `./bin/ltx25 serve` (ready in ~6 s).
+5. **Render something small first** — the first job after a start has to page in
+   ~34 GiB of weights, so allow **68–77 s**, then 30–39 s per comparable clip:
+   `./bin/ltx25 i2v -i photo.jpg -p "camera drifts closer; steam curls upward" -d 3 --preset draft`
+
 **Contents** ·
-[Start here: the servers](#start-here-the-two-servers) ·
+[Start here: the short version](#start-here--the-short-version) ·
+[Start here: the two servers](#start-here-the-two-servers) ·
 [Quick start](#quick-start-recipes) ·
 [CLI reference](#cli-reference) ·
 [Browser app](#browser-app) ·
@@ -488,7 +535,7 @@ Hugging Face hub cache.
 | variable | effect |
 |---|---|
 | `LTX25_PYTHON` | interpreter for the launcher (needs Python ≥ 3.10) |
-| `LTX25_COMFY_HOME` (or `COMFY_HOME`) | directory containing `ComfyUI/main.py` |
+| `LTX25_COMFY_HOME` (or `COMFY_HOME`) | the ComfyUI checkout **or** the directory above it; a bad value is reported, not ignored |
 | `LTX25_COMFY_PYTHON` | interpreter used to run the **engine** (its venv has the model runtime) |
 | `LTX25_HOST` | engine URL (default `http://127.0.0.1:8188`) |
 | `LTX25_GUI_PORT` | front-end port (default 8899) |
@@ -510,6 +557,8 @@ browser). All git-ignored.
 | `serve --status` says `up: false` but a ComfyUI window exists | different port — `./bin/ltx25 serve --host http://127.0.0.1:<port>` |
 | `cannot listen on 127.0.0.1:8899` | something holds the port: `ss -ltnp \| grep 8899`, or drop `--port` |
 | `these required LTX-2.5 files are not on disk` | run the printed `hf download` (repo is gated → `hf auth login` first), or point `LTX25_COMFY_HOME` at the right tree |
+| `!! config: LTX25_COMFY_HOME=… ignored - no ComfyUI/main.py found there` | the path is wrong (typo, unmounted disk): `ltx25 doctor` shows which tree it fell back to; set the variable to the folder holding `main.py` or its parent |
+| `install : … (MISSING)` in `doctor` | the resolved tree has no `ComfyUI/main.py` — fix `LTX25_COMFY_HOME` |
 | `graph rejected … Invalid image file: x.jpg` | the file must be inside ComfyUI's `input/`; the app uploads it to `input/ltx25/` and references it with its subfolder — this error usually means a stale/renamed file |
 | `width 1280 is not a multiple of 64 …` | two-stage doubles a half-size pass: use a 64-px size (`1280x704`), or `--no-refine` |
 | `graph does not type-check against this engine` | ComfyUI is older than the graph expects: update to ≥ 0.46 and restart the engine |
@@ -533,7 +582,7 @@ engine's own validation message verbatim.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests        # 54 tests, no third-party deps
+python3 -m unittest discover -s tests        # 64 tests, no third-party deps
 ./bin/ltx25 preview -p "…" --dry-run         # graph digest + JSON to stdout
 pip install -e .                             # optional: `ltx25` on PATH (verified)
 ```
