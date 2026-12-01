@@ -117,8 +117,14 @@ def status(url: str | None = None) -> dict:
 
 
 def start(url: str | None = None, wait: float = 240.0, extra_args: list[str] | None = None,
-          log_file: Path | None = None, foreground: bool = False) -> Comfy:
-    """Launch the local ComfyUI server and wait until it answers."""
+          log_file: Path | None = None, foreground: bool = False,
+          listen: str = "127.0.0.1") -> Comfy:
+    """Launch the local ComfyUI server and wait until it answers.
+
+    `listen` stays on loopback by default: the front end proxies the engine, so
+    other devices do not need it. Exposing ComfyUI hands out its whole queue and
+    file tree to anyone on the network, with no authentication of any kind.
+    """
     c = client(url)
     if c.alive():
         return c
@@ -130,7 +136,7 @@ def start(url: str | None = None, wait: float = 240.0, extra_args: list[str] | N
         )
     py = config.comfy_venv_python()
     port = _port_of(c.host)
-    args = [str(py), "main.py", "--listen", "127.0.0.1", "--port", str(port),
+    args = [str(py), "main.py", "--listen", listen, "--port", str(port),
             *config.SERVER_ARGS, *(extra_args or [])]
     log_path = log_file or (config.log_dir() / f"comfyui-{time.strftime('%Y%m%d-%H%M%S')}.log")
     env = config.rocm_env()

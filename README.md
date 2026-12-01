@@ -30,6 +30,7 @@ photo ──┘                       ▲
 
 # 2. open the app in your browser  ->  http://127.0.0.1:8899
 ./bin/ltx25 gui
+./bin/ltx25 gui --lan    # same app from a phone on your network, behind a token
 
 # ...or skip the GUI: a render starts the engine on its own
 ./bin/ltx25 t2v -p "Slow push-in on a red fox shaking snow from its coat in a birch \
@@ -153,9 +154,48 @@ ssh -L 8899:127.0.0.1:8899 <this-box>
 # then open http://localhost:8899 from your own machine
 ```
 
-Both servers bind to `127.0.0.1` and have **no authentication** — ComfyUI's
-queue has none either, so anyone with LAN access could run jobs and read files.
-Keep them local.
+By default both bind to `127.0.0.1` only, and neither has accounts: ComfyUI's
+queue has no authentication at all, so exposing it hands a stranger your GPU, RAM
+and the files under the ComfyUI input/output trees.
+
+### Reach it from a phone or another machine
+
+```bash
+./bin/ltx25 gui --lan                          # 0.0.0.0 + a printed token URL
+./bin/ltx25 gui --lan --token pick-your-own-secret
+./bin/ltx25 gui --bind 192.168.178.30 --port 8899    # one specific interface
+./bin/ltx25 gui --lan --no-token --yes               # fully open - read the warning
+```
+
+`--lan` **arms a shared token** automatically and prints the URL to open:
+
+```
+  front end : http://127.0.0.1:8899/
+  on your network : http://192.168.178.30:8899/?token=Syi0QO8WNjPoIc6eg4qZ0w
+  protected by token: Syi0QO8WNjPoIc6eg4qZ0w  (loopback never needs it)
+  note: browsers only hand out the microphone on localhost/https, so the mic
+        button stays disabled on http://<lan-ip>.
+```
+
+How the gate behaves — each row is a test, not an intention:
+
+| request | result |
+|---|---|
+| `http://127.0.0.1:8899/` on this machine | allowed; a token is never needed locally |
+| LAN address, no token | `401`; a browser gets a small paste-the-token page |
+| LAN with `?token=…` | allowed, and a `ltx25` cookie is set so **thumbnails, audio and video load** without a token on every URL |
+| LAN with a wrong token | `401`, compared with `hmac.compare_digest` so it cannot be timing-attacked |
+| `POST /api/render` from the LAN without the token | `401` — opening the box does not hand out the GPU |
+| `--no-token` | prints a warning and refuses to start unless you also pass `--yes` |
+
+The engine stays on loopback even with `gui --lan`, because the front end proxies
+it. `serve --lan` exists for when you really want ComfyUI itself reachable and
+also demands `--yes`.
+
+Worth doing anyway: firewall it (`sudo ufw limit 8899/tcp`, or allow just your
+subnet). The token appears in your shell history and in the shared URL, and plain
+HTTP means it crosses the LAN in clear text — fine at home, not on a public
+network.
 
 ### 3. You usually don't need either command
 
@@ -408,7 +448,8 @@ ltx25 <command> [options]        (or ./bin/ltx25, or `pip install -e .` → ltx2
 | `doctor` | GPU/ROCm facts, engine status, weight inventory, paths |
 | `models` | every LTX-2.5 file on disk vs the HF repo's list; `--json` |
 | `serve` | engine lifecycle: default start, `--stop`, `--status`, `--foreground`, `--log`, `--comfy-arg=FLAG`, `serve -- <flags>`, `--wait` |
-| `gui` | browser front end; `--port`, `--no-open` |
+| `gui` | browser front end; `--port`, `--no-open`, `--lan`, `--bind`, `--token`, `--no-token` |
+| `serve --lan` | expose ComfyUI itself on `0.0.0.0` (needs `--yes`; normally unneeded) |
 | `gallery` | recent clips with resolution, seed, GPU seconds; `--dir`, `--limit` |
 | `clean` | remove old uploads/voice previews the app left behind; `--keep`, `--older-days`, `--dry-run`, `--no-logs` |
 | `log` | tail the engine log; `-n/--lines`, `--file` |
@@ -698,6 +739,8 @@ Hugging Face hub cache.
 | `LTX25_COMFY_PYTHON` | interpreter used to run the **engine** (its venv has the model runtime) |
 | `LTX25_HOST` | engine URL (default `http://127.0.0.1:8188`) |
 | `LTX25_GUI_PORT` | front-end port (default 8899) |
+| `LTX25_GUI_BIND` | bind address; `0.0.0.0` opens the local network (same as `--lan`) |
+| `LTX25_GUI_TOKEN` | token required from non-loopback clients (`--token` beats it) |
 | `LTX25_OUTPUT_DIR` | where clips land (default `<repo>/renders`) |
 | `LTX25_CONNECT_TIMEOUT` | engine liveness timeout (default 4 s) |
 | `LTX25_TTS_URL` | TTS server for `--say` (default `http://127.0.0.1:8000`) |
@@ -752,6 +795,9 @@ tree above. All git-ignored.
 | face/detail soft in `draft` | expected: draft is 0.3 MP with one refine step. Re-render `--preset standard` with the same seed |
 | render hangs with **no** `step x/y` lines, GPU at 0 % | memory starvation: the loader is thrashing swap. `free -g`, close other GPU users, `./bin/ltx25 serve --stop && ./bin/ltx25 serve`; the `--min-free-gib` guard is meant to refuse before this (see [Memory](#memory-and-why-renders-stall)) |
 | engine died mid-render | `./bin/ltx25 doctor --engine-log` or `./bin/ltx25 log -n 100`, then `./bin/ltx25 serve` |
+| another device gets **401 / "token required"** | paste the token printed by `ltx25 gui --lan`; lost it? restart the front end or start it with `--token <yours>` — loopback always works without one |
+| phone connects but thumbnails or sound are missing | the cookie was blocked (private browsing); reopen the `?token=…` URL in a normal tab |
+| `serve --lan` refuses to start | it demands `--yes`: ComfyUI has no auth, so that opens queue, interrupt and file reads to the whole LAN |
 | mic button does nothing / says unavailable | browsers block `getUserMedia` off `localhost`/`https` — open `http://localhost:8899` through `ssh -L 8899:127.0.0.1:8899 <this-box>`, and check the OS microphone permission for the browser |
 | `--say` produced almost nothing | the TTS model lost RAM to a warm ComfyUI: `curl -X POST http://127.0.0.1:8000/restart_server`, free RAM, retry (the app already retries once) |
 | `a2v` clip is 1 frame shorter than the audio | intentional: length rounds to `8n+1` frames, and the tail of the waveform is cut, not the head — trim with `--audio-start` if the first syllable matters |
@@ -767,7 +813,7 @@ engine's own validation message verbatim.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests        # 120 tests, no third-party deps
+python3 -m unittest discover -s tests        # 137 tests, no third-party deps
 ./bin/ltx25 preview -p "…" --dry-run         # graph digest + JSON to stdout
 pip install -e .                             # optional: `ltx25` on PATH (verified)
 ```
@@ -808,8 +854,9 @@ setting that caused them.
 
 * The `ltx-pipelines` and Diffusers paths in the model card are not used here
   and do not work on this GPU stack; only the ComfyUI-native route is supported.
-* The browser front end and the engine have **no authentication** — local
-  bindings only.
+* Neither server has accounts. Both bind to loopback unless you pass `--lan`, in
+  which case the front end requires a shared token (`--no-token --yes` opts out of
+  that knowingly). The engine has no token of its own — keep it on loopback.
 * LTX-2.5 is a generative model: it produces plausible but fictional video
   **and audio**. Label synthetic media, do not present it as documentary
   footage, and do not use it to misrepresent real people or events.

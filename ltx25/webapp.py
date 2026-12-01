@@ -6,16 +6,22 @@ A stdlib `http.server` that
     nothing but 127.0.0.1),
   * runs renders in worker threads and exposes progress as plain JSON.
 
-It binds to 127.0.0.1 only; the machine has no auth service and the queue is
-open, so this is deliberately not exposed on the LAN.
+By default it binds 127.0.0.1: there are no accounts here, and a render costs the
+whole machine. `--lan` binds 0.0.0.0 and arms a shared token (`authorized()`),
+which every non-loopback request must present as `?token=`, `X-Auth-Token` or the
+`ltx25` cookie that a tokened page view sets - that cookie is what lets
+thumbnails, audio and video tags load afterwards. Loopback is always exempt, so
+the machine's own user can never be locked out.
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -242,8 +248,32 @@ def spec_from_payload(b: dict) -> tuple[specs.RenderSpec, dict | None]:
     return s, pending_say
 
 
+# Test hook: force the token check even for loopback clients.
+REQUIRE_TOKEN_FOR_LOOPBACK = False
+LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def authorized(client_ip: str, provided: str | None, required: str | None) -> bool:
+    """Is this request allowed?
+
+    Loopback is always allowed - the machine's own user must never be locked out
+    by a token they cannot see. Anyone else needs the shared token when one is
+    configured. Compared with compare_digest so a guess cannot be timed.
+    """
+    if not required:
+        return True
+    if client_ip in LOOPBACK and not REQUIRE_TOKEN_FOR_LOOPBACK:
+        return True
+    return bool(provided) and hmac.compare_digest(str(provided), str(required))
+
+
+def new_token(nbytes: int = 16) -> str:
+    return secrets.token_urlsafe(nbytes)[:22]
+
+
 class Handler(BaseHTTPRequestHandler):
     host: str = config.DEFAULT_HOST
+    token: str | None = None
     server_version = "ltx25/1.0"
 
     # --------------------------------------------------------------- plumbing
@@ -269,6 +299,53 @@ class Handler(BaseHTTPRequestHandler):
     def json(self, obj, code: int = 200) -> None:
         self._send(code, json.dumps(obj).encode())
 
+    # ------------------------------------------------------------ access control
+    def _provided_token(self) -> str | None:
+        q = parse.parse_qs(parse.urlparse(self.path).query)
+        if q.get("token"):
+            return q["token"][0]
+        hdr = self.headers.get("X-Auth-Token")
+        if hdr:
+            return hdr.strip()
+        cookie = self.headers.get("Cookie", "")
+        for part in cookie.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == "ltx25":
+                return v
+        return None
+
+    def _guard(self) -> bool:
+        """False (and a 401 already sent) when the caller may not use this server."""
+        if authorized(self.client_address[0], self._provided_token(), self.token):
+            return True
+        if "text/html" in (self.headers.get("Accept") or ""):
+            return self._token_page()
+        self._send(401, json.dumps({
+            "error": "this front end is reachable from the local network and needs the "
+                     "token shown in the terminal that started it",
+            "hint": "open http://<host>:<port>/?token=<token> once; a cookie is set "
+                    "afterwards so images and audio load too",
+        }).encode(), extra={"WWW-Authenticate": 'Bearer realm="ltx25"'})
+        return False
+
+    def _token_page(self) -> bool:
+        """A minimal sign-in page so another device can paste the token once."""
+        page = b"""<!doctype html><meta charset=utf-8>
+<title>ltx25 - token required</title>
+<style>body{background:#0c0e12;color:#e8ecf4;font:15px system-ui;display:grid;place-items:center;height:100vh;margin:0}
+.c{background:#141821;border:1px solid #262d3a;border-radius:12px;padding:26px;max-width:430px}
+input{width:100%;padding:10px;background:#0f131a;border:1px solid #262d3a;color:#e8ecf4;border-radius:8px;font:14px monospace;box-sizing:border-box;margin:12px 0}
+button{background:#ff7a45;border:0;color:#1a0b04;font:700 14px system-ui;padding:10px 16px;border-radius:8px;cursor:pointer}
+small{color:#9aa6bd}</style>
+<div class=c><b>ltx25 is open on your network</b><br>
+<small>Paste the token printed in the terminal that ran <code>ltx25 gui --lan</code>.</small>
+<form onsubmit="location='/?token='+encodeURIComponent(document.getElementById('t').value);return false">
+<input id=t placeholder="token" autocomplete="off"><button>Continue</button></form></div>
+<script>document.getElementById('t').focus();
+if(location.hash)document.getElementById('t').value=decodeURIComponent(location.hash.slice(1));</script>"""
+        self._send(401, page, "text/html; charset=utf-8")
+        return False
+
     def _body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n) if n else b""
@@ -284,9 +361,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         u = parse.urlparse(self.path)
         path, q = u.path, parse.parse_qs(u.query)
+        if not self._guard():
+            return
         if path in ("/", "/index.html"):
-            html = (STATIC / "index.html")
-            return self._send(200, html.read_bytes(), "text/html; charset=utf-8")
+            html = (STATIC / "index.html").read_text()
+            head = ""
+            if self.token:
+                # the page must sign its own fetches and media URLs with the token
+                head = f"<script>window.LTX_TOKEN={json.dumps(self.token)};</script>"
+                html = html.replace("<script>", head + "<script>", 1)
+            extra = {}
+            tok = (q.get("token") or [""])[0]
+            if tok and (not self.token or hmac.compare_digest(tok, self.token)):
+                # remember it, so subresources without ?token= still load
+                extra["Set-Cookie"] = f"ltx25={tok}; Path=/; Max-Age=86400; SameSite=Lax"
+            return self._send(200, html.encode(), "text/html; charset=utf-8", extra)
         if path == "/api/status":
             return self.json(self.status())
         if path == "/api/jobs":
@@ -314,6 +403,8 @@ class Handler(BaseHTTPRequestHandler):
         return self.json({"error": "not found"}, 404)
 
     def do_POST(self) -> None:  # noqa: N802
+        if not self._guard():
+            return
         path = parse.urlparse(self.path).path
         if path == "/api/render":
             return self.api_render()
@@ -571,21 +662,49 @@ def media_roots() -> list[Path]:
 
 
 def serve(host: str = config.DEFAULT_HOST, port: int | None = None,
-          open_browser: bool = True, strict_port: bool = False) -> int:
-    """Serve the front end. `strict_port` refuses to silently move elsewhere."""
+          open_browser: bool = True, strict_port: bool = False,
+          bind: str | None = None, token: str | None = None,
+          no_token: bool = False) -> int:
+    """Serve the front end.
+
+    bind="0.0.0.0" opens it to the local network; that arms a shared token unless
+    one is given or `no_token=True` accepts the risk explicitly.
+    """
     Handler.host = host
+    bind = config.gui_bind(bind)
+    open_net = config.open_bind(bind)
+    if open_net and not no_token:
+        Handler.token = config.gui_token(token) or new_token()
+    elif no_token:
+        Handler.token = None
+    else:
+        Handler.token = config.gui_token(token)
     if port is None or not strict_port:
         port = config.pick_free_port(port or config.GUI_PORT)
     try:
-        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        httpd = ThreadingHTTPServer((bind, port), Handler)
     except OSError as e:
-        print(f"!! cannot listen on 127.0.0.1:{port}: {e}\n"
+        print(f"!! cannot listen on {bind}:{port}: {e}\n"
               f"   something else holds that port; drop --port to pick a free one",
               file=sys.stderr)
         return 1
     url = f"http://127.0.0.1:{port}/"
     print(BANNER_LINE, flush=True)
     print(f"  front end : {url}", flush=True)
+    if open_net:
+        for ip in (config.lan_ipv4() or ["<this-machine-ip>"]):
+            share = f"http://{ip}:{port}/"
+            if Handler.token:
+                share += f"?token={Handler.token}"
+            print(f"  on your network : {share}", flush=True)
+        if Handler.token:
+            print(f"  protected by token: {Handler.token}"
+                  "  (loopback never needs it; ltx25 gui --no-token to drop it)", flush=True)
+        else:
+            print("  ⚠ NO TOKEN: anyone on the LAN can render, spend the GPU/RAM and read "
+                  "files in the ComfyUI input/output trees.", file=sys.stderr, flush=True)
+        print("  note: browsers only hand out the microphone on localhost/https, so the "
+              "mic button stays disabled on http://<lan-ip>.", flush=True)
     print(f"  engine    : {host}"
           + ("" if Comfy(host).alive(3) else "   (start it: ltx25 serve)"), flush=True)
     print(f"  clips dir : {config.output_dir()}", flush=True)

@@ -352,9 +352,21 @@ def cmd_serve(a: argparse.Namespace) -> int:
     # `--comfy-arg=--highvram` and `serve -- --highvram` both work; a bare
     # `--comfy-arg --highvram` cannot, argparse would eat the value
     extra = list(a.comfy_arg or []) + list(a.comfy_extra or [])
+    listen = "127.0.0.1"
+    if getattr(a, "lan", False):
+        if not a.yes:
+            print("!! exposing the engine (ComfyUI) on 0.0.0.0 means anyone on your LAN can "
+                  "queue jobs, interrupt renders and read files under the ComfyUI tree - "
+                  "there is no authentication.\n"
+                  "   the web app already proxies it, so phones and laptops do not need this.\n"
+                  "   repeat with --yes to accept.", file=sys.stderr)
+            return 2
+        listen = "0.0.0.0"
+        print("!! warning: engine open on 0.0.0.0 - unauthenticated queue and file access "
+              "for the whole local network", file=sys.stderr)
     try:
         c = eng.start(a.host, wait=a.wait, extra_args=extra,
-                      log_file=Path(a.log) if a.log else None)
+                      log_file=Path(a.log) if a.log else None, listen=listen)
     except Exception as e:
         print(f"!! {e}", file=sys.stderr)
         return 1
@@ -438,9 +450,17 @@ def cmd_cancel(a: argparse.Namespace) -> int:
 def cmd_gui(a: argparse.Namespace) -> int:
     from .webapp import serve
 
+    bind = config.LAN_BIND if a.lan else a.bind
+    if a.lan and a.no_token and not a.yes:
+        print("!! opening 0.0.0.0 without a token lets anyone on your network render,"
+              " spend the GPU and read files in the ComfyUI trees.\n"
+              "   repeat with --yes to accept, or drop --no-token to use a token.",
+              file=sys.stderr)
+        return 2
     # an explicit --port must be honoured (a silently moved port breaks bookmarks)
     return serve(host=a.host, port=a.port, open_browser=not a.no_open,
-                 strict_port=a.port is not None)
+                 strict_port=a.port is not None, bind=bind,
+                 token=a.token, no_token=a.no_token)
 
 
 # -------------------------------------------------------------------- parser wiring
@@ -507,6 +527,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--foreground", action="store_true", help="run in this terminal")
     s.add_argument("--wait", type=float, default=240.0)
     s.add_argument("--log", help="write the engine log here")
+    s.add_argument("--lan", action="store_true",
+                   help="also expose ComfyUI itself on 0.0.0.0 - usually unnecessary: the "
+                        "front end proxies it, and this gives the whole network an "
+                        "unauthenticated queue and file browser")
+    s.add_argument("--yes", action="store_true", help="confirm --lan for the engine")
     s.add_argument("--comfy-arg", action="append",
                    help="extra flag for ComfyUI's main.py, e.g. --comfy-arg=--highvram "
                         "(repeatable); everything after `--` is passed through too")
@@ -544,7 +569,16 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--port", type=int, default=None,
                    help=f"front-end port (default {config.GUI_PORT}, or the next free one)")
     u.add_argument("--no-open", action="store_true", help="do not open a browser")
-    u.set_defaults(func=cmd_gui)
+    u.add_argument("--lan", action="store_true",
+                   help="listen on 0.0.0.0 so other devices on the local network can connect "
+                        "(arms a shared token; env LTX25_GUI_BIND does the same)")
+    u.add_argument("--bind", default=None, help="explicit bind address (default 127.0.0.1)")
+    u.add_argument("--token", default=None,
+                   help="token required from non-localhost clients (default: generated)")
+    u.add_argument("--no-token", action="store_true",
+                   help="with --lan, allow the whole local network without any token (risky)")
+    u.add_argument("--yes", action="store_true", help="confirm --lan --no-token")
+    u.set_defaults(func=cmd_gui, lan=False, bind=None, token=None, no_token=False, yes=False)
 
     vc = sub.add_parser("voices", help="list reference voices on the local TTS server")
     vc.add_argument("--url", help="TTS server URL (default http://127.0.0.1:8000)")

@@ -294,6 +294,12 @@
 
 <script>
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
+
+// When served to the local network, the page is injected with a token: sign every
+// API call with it. Media tags ride on the cookie the server sets, so they need
+// nothing here.
+if(window.LTX_TOKEN){ const _fetch=window.fetch.bind(window);
+  window.fetch=(u,o={})=>_fetch(u,{...o,headers:{'X-Auth-Token':window.LTX_TOKEN,...(o.headers||{})}}); }
 let mode='t2v', imgPath=null, lastPath=null, activeJob=null, poll=null, gallery=[];
 let audioPath=null, audioDur=0, srcKind='say', ttsInfo={up:false,voices:[]};
 let preview=null;                 // {path,url,duration,sig} from "Hear this voice"

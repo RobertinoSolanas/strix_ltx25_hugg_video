@@ -230,6 +230,55 @@ def hardware() -> Hardware:
     return hw
 
 
+# ------------------------------------------------------------------ LAN exposure
+
+# The front end listens on loopback unless asked otherwise. Opening it to the
+# local network is a real decision: this app has no accounts, and a render
+# consumes most of the machine. So `--lan` binds 0.0.0.0 *and* arms a shared
+# token, which every non-loopback request must present.
+LAN_BIND = "0.0.0.0"
+
+
+def gui_bind(explicit: str | None = None) -> str:
+    """Bind address for the front end (CLI flag beats env beats loopback)."""
+    return (explicit or os.environ.get("LTX25_GUI_BIND") or "127.0.0.1").strip()
+
+
+def open_bind(bind: str) -> bool:
+    return bind in ("0.0.0.0", "::", "*")
+
+
+def gui_token(explicit: str | None = None) -> str | None:
+    """Shared token required from non-loopback clients (None = open network)."""
+    if explicit:
+        return explicit
+    v = os.environ.get("LTX25_GUI_TOKEN", "").strip()
+    return v or None
+
+
+def lan_ipv4() -> list[str]:
+    """Reachable IPv4 addresses of this machine, primary first."""
+    addrs: list[str] = []
+    try:
+        # the interface the default route uses is the one clients will reach
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("192.168.1.1", 1))
+            addrs.append(s.getsockname()[0])
+        finally:
+            s.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in addrs and not ip.startswith("127."):
+                addrs.append(ip)
+    except OSError:
+        pass
+    return addrs
+
+
 def port_open(url: str = DEFAULT_HOST) -> bool:
     """True when something already answers on the engine's /system_stats."""
     from .comfy import Comfy
