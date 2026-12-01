@@ -224,11 +224,13 @@ __marimo__/
 
 # ---------------------------------------------------------------------------
 # ltx25 app state (see README.md)
-#   renders/   generated clips + .json sidecars + .strip.jpg contact sheets
-#   .ltx25/    engine logs written by `ltx25 serve`, images dropped in the browser
+#   renders/     generated clips + .json sidecars + .strip.jpg contact sheets
+#   recordings/  voice takes the user chose to keep (never pruned by `ltx25 clean`)
+#   .ltx25/      engine logs, dropped uploads, voice previews - scratch, pruned
 # build/ dist/ *.egg-info/ are already covered by the Python template above
 # ---------------------------------------------------------------------------
 renders/
+recordings/
 .ltx25/
 *.mp4
 *.strip.jpg

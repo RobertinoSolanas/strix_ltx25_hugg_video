@@ -72,6 +72,14 @@
     cursor:pointer;transition:.15s;font-size:13px
   }
   .drop:hover,.drop.hot{border-color:var(--accent);color:var(--ink);background:#171c25}
+  .in .b{
+    flex:none;background:#0f131a;border:1px solid var(--line);color:var(--ink2);width:24px;height:24px;
+    border-radius:6px;cursor:pointer;font:12px/1 system-ui;padding:0;text-decoration:none;
+    display:inline-flex;align-items:center;justify-content:center
+  }
+  .in .b:hover{color:var(--ink);border-color:var(--accent2)}
+  .in .b.ok{color:var(--ok);border-color:var(--ok)}
+  #micNote:not(:empty){color:var(--warn);margin-top:6px}
   button.live{color:#fff;border-color:var(--err);background:var(--err);animation:pulse 1.2s infinite}
   @keyframes pulse{50%{opacity:.55}}
   /* selected inputs */
@@ -168,6 +176,7 @@
             <button class="ghost" id="tryVoice" style="flex:none">▶ Hear this voice</button>
             <span class="hint" style="margin:0">synthesises only — no video, no GPU wait</span>
           </div>
+          <div class="hint" id="micNote"></div>
           <div class="hint" id="ttsNote">checking the speech server…</div>
         </div>
 
@@ -302,6 +311,7 @@ if(window.LTX_TOKEN){ const _fetch=window.fetch.bind(window);
   window.fetch=(u,o={})=>_fetch(u,{...o,headers:{'X-Auth-Token':window.LTX_TOKEN,...(o.headers||{})}}); }
 let mode='t2v', imgPath=null, lastPath=null, activeJob=null, poll=null, gallery=[];
 let audioPath=null, audioDur=0, srcKind='say', ttsInfo={up:false,voices:[]};
+let savedPath=null;                 // {name,dir,url} once kept on the machine
 let preview=null;                 // {path,url,duration,sig} from "Hear this voice"
 let audioOrigin=null;             // 'file' (dropped) | 'preview' (synthesised)
 const saySig=()=>[$('#say').value.trim(),$('#voiceSel').value,$('#lang').value.trim()].join('||');
@@ -394,7 +404,7 @@ $('#dropA').ondragleave=()=>$('#dropA').classList.remove('hot');
 $('#dropA').ondrop=e=>{e.preventDefault();$('#dropA').classList.remove('hot');
   if(e.dataTransfer.files[0]) uploadAudio(e.dataTransfer.files[0]);};
 $('#fileA').onchange=e=>{ if(e.target.files[0]) uploadAudio(e.target.files[0]); e.target.value=''; };
-async function uploadAudio(file){
+async function uploadAudio(file, keep){
   const fd=new FormData(); fd.append('audio',file);
   const fromMic=/^mic[-_]/i.test(file.name||'');
   $('#dropA').innerHTML='<span class="spin"></span> reading audio…';
@@ -405,8 +415,25 @@ async function uploadAudio(file){
     $('#dropA').innerHTML=`♪ ${esc(r.name)} · <b style="color:var(--ink)">${r.duration}s</b>`;
     if(srcKind!=='file'){ $$('#srcTabs button').forEach(o=>o.classList.toggle('on',o.dataset.src==='file'));
       srcKind='file'; $('#sayPane').style.display='none'; $('#filePane').style.display='block'; }
-  }catch(e){ audioPath=null; audioDur=0; audioOrigin=null; $('#dropA').innerHTML='⚠ '+e.message; }
+  }catch(e){ audioPath=null; audioDur=0; audioOrigin=null; savedPath=null; $('#dropA').innerHTML='⚠ '+e.message; }
   renderInputs(); recompute();
+  // a take you just recorded should not live or die with the scratch folder
+  if((fromMic || keep) && audioPath) saveVoice(false);
+}
+
+// Keep a recording out of the scratch pile ("ltx25 clean" prunes that one).
+async function saveVoice(notify=true){
+  if(!audioPath) return null;
+  try{
+    const r=await (await fetch('/api/save',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({path:audioPath})})).json();
+    if(r.error){ if(notify) fail('could not save the take: '+r.error); return null; }
+    savedPath=r;
+    if(notify) $('#micNote').innerHTML=`saved <b>${esc(r.name)}</b> (${r.mib} MiB) to <code>${esc(r.dir)}</code>`;
+    renderInputs();
+    return r;
+  }catch(e){ if(notify) fail('could not save the take: '+e.message); return null; }
 }
 
 async function loadVoices(){
@@ -458,24 +485,39 @@ const PLACEHOLDER={drop1:'drop an image or click to choose',drop2:'drop an image
                    dropA:'drop a voice file (wav · mp3 · ogg) or click to choose'};
 function renderInputs(){
   const box=$('#inputs'); if(!box) return;
+  const M={audio:'remove voice', image:'remove start frame', last:'remove last frame'};
+  const kill=id=>`<button class="x" title="${M[id]}" onclick="clearInput('${id}')">✕</button>`;
   const thumb=(id,label,path)=>path?`
     <div class="in"><img src="/media?path=${encodeURIComponent(path)}" alt="${label}">
-      <div class="t"><b>${label}</b><span id="nm-${id}">selected</span></div>
-      <button class="x" title="remove ${label}" onclick="clearInput('${id}')">✕</button></div>`:'';
-  const voice = audioPath ? `
-    <div class="in"><div class="t"><b>Voice</b>${audioDur?audioDur+' s · ':''}${
-      {preview:'synthesised', mic:'mic take'}[audioOrigin]||'your file'}</div>
+      <div class="t"><b>${label}</b>selected</div>${kill(id)}</div>`:'';
+  // the voice chip: player, plus ways to keep it
+  let voice='';
+  if(audioPath){
+    const kindLbl={preview:'synthesised', mic:'mic take'}[audioOrigin]||'your file';
+    const keep = savedPath
+      ? `<a class="b ok" title="saved: ${esc(savedPath.dir)}" href="${savedPath.url}&download=${encodeURIComponent(savedPath.name)}" download="${esc(savedPath.name)}">✓</a>`
+      : `<a class="b" title="⤓ Save to this machine (recordings/)" href="#" onclick="saveVoice();return false">💾</a>`;
+    voice = `
+    <div class="in"><div class="t"><b>Voice</b>${audioDur?audioDur+' s · ':''}${kindLbl}</div>
       <audio controls preload="metadata" src="/media?path=${encodeURIComponent(audioPath)}"></audio>
-      <button class="x" title="remove voice" onclick="clearInput('audio')">✕</button></div>` : '';
+      ${keep}
+      <a class="b" title="download to this device" href="/media?path=${encodeURIComponent(audioPath)}&download=1"
+         download="${esc((audioPath.split('/').pop()||'voice.wav'))}">⤓</a>${kill('audio')}</div>`;
+  }
   box.innerHTML = thumb('image','Start frame', mode==='t2v'?'':imgPath)
                 + thumb('last','Last frame', mode==='flf2v'?lastPath:'')
                 + (mode==='a2v' ? voice : '');
+  micHint();
 }
+
 function clearInput(kind){
-  if(kind==='image'){ imgPath=null; imgAspect=null; firstLoaded=false; $('#drop1').innerHTML=PLACEHOLDER.drop1; }
+  if(kind==='image'){ imgPath=null; imgAspect=null; firstLoaded=false;
+                      $('#drop1').innerHTML=PLACEHOLDER.drop1; }
   if(kind==='last'){ lastPath=null; $('#drop2').innerHTML=PLACEHOLDER.drop2; }
-  if(kind==='audio'){ audioPath=null; audioDur=0; audioOrigin=null; preview=null;
-                      $('#dropA').innerHTML=PLACEHOLDER.dropA; }
+  if(kind==='audio'){
+    audioPath=null; audioDur=0; audioOrigin=null; preview=null; savedPath=null;
+    $('#dropA').innerHTML=PLACEHOLDER.dropA;
+  }
   renderInputs(); recompute();
 }
 
@@ -516,14 +558,26 @@ $('#tryVoice').onclick=previewVoice;
 // ------------------------------------------------------------------ mic capture
 let mstream=null, mrec=null, recTick=null, recT0=0;
 const REC_MAX=20;                        // clips are capped at 20 s anyway
+// Browsers hand out a microphone only on a trusted origin: localhost or https.
+// Over a plain http://192.168.x.x URL navigator.mediaDevices is undefined, so
+// say that plainly (and before the click) instead of blaming MediaRecorder.
+const micUsable=()=>!!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia
+                       && window.MediaRecorder);
+function micHint(){
+  const el=$('#micNote'); if(!el) return;
+  const ok=micUsable();
+  $('#rec').disabled=!ok;
+  if(ok){ if(!savedPath || !savedPath.name) el.innerHTML=''; return; }
+  el.innerHTML=`The mic needs a trusted address — browsers block it on
+    <code>http://${esc(location.hostname)}</code>. On this machine open
+    <a href="http://127.0.0.1:${location.port||'8899'}/?mode=a2v">http://127.0.0.1:${location.port||'8899'}</a>,
+    serve it over <b>https</b>, or drop a file / pick a synthesised voice.`;
+}
 const fmtT=s=>`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
 function stopRec(){ if(mrec && mrec.state==='recording') mrec.stop(); }
 async function toggleRec(){
   if(mrec && mrec.state==='recording') return stopRec();
-  if(!navigator.mediaDevices || !window.MediaRecorder)
-    return fail('This browser cannot record audio (no MediaRecorder).');
-  const insecure = !['localhost','127.0.0.1'].includes(location.hostname) && location.protocol!=='https:';
-  if(insecure) return fail('Browsers only allow the mic on localhost or https — reach this app through an ssh -L tunnel and open http://localhost.');
+  if(!micUsable()){ micHint(); return; }   // the note under the button says why
   fail('');
   try{ mstream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}}); }
   catch(e){ return fail('Microphone unavailable: '+(e.message||e.name)); }
@@ -539,7 +593,8 @@ async function toggleRec(){
     $('#rec').textContent='● Record from mic'; $('#rec').classList.remove('live');
     $('#recT').style.display='none';
     if(!blob.size) return fail('Recording came out empty — check the mic input device.');
-    uploadAudio(new File([blob], `mic-${Date.now()}${ext}`, {type}));
+    const stamp=new Date().toISOString().slice(0,19).replace(/[-:T]/g,'');
+    uploadAudio(new File([blob], `mic-${stamp}${ext}`, {type}), true);
   };
   mrec.start(); recT0=Date.now();
   $('#rec').textContent='■ Stop'; $('#rec').classList.add('live');
@@ -570,7 +625,13 @@ $('#go').onclick=async()=>{
         body.say=text; body.voice=$('#voiceSel').value||null; body.language=$('#lang').value.trim()||null;
       }
     }else{
-      if(!audioPath) return fail('Drop an audio file, or switch to "Say this text".');
+      if(!audioPath){
+        if(!micUsable()){ micHint();
+          return fail('No audio yet: the mic is blocked from this address (see the note), '
+                    + 'so drop a file or switch to "Say this text".'); }
+        return fail('No audio yet: press ● Record from mic, drop a file, or switch to '
+                  + '"Say this text".');
+      }
       body.audio_path=audioPath;
       body.audio_start=parseFloat($('#aStart').value)||0;
       body.audio_duration=parseFloat($('#aDur').value)||undefined;
@@ -657,7 +718,7 @@ async function gallery_$$(){
   });
 }
 
-status(); loadVoices(); gallery_$$(); renderInputs(); setInterval(status,20000);
+status(); loadVoices(); gallery_$$(); renderInputs(); micHint(); setInterval(status,20000);
 
 // deep link: /?mode=a2v opens the Voice tab (after the panels exist and voices loaded)
 const wantMode=new URLSearchParams(location.search).get('mode');

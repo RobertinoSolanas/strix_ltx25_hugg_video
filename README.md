@@ -518,9 +518,19 @@ ltx25 <command> [options]        (or ./bin/ltx25, or `pip install -e .` → ltx2
   (clearing the picture also resets the aspect used for sizing)
 * **● Record from mic** captures your voice right in the browser (MediaRecorder →
   webm/opus, live timer, auto-stop at 20 s) and it lands in the same strip as a
-  `mic take` — no transcoding anywhere, ComfyUI reads the uploaded bytes as they
-  are. Browsers only expose the mic on `localhost`/`https`, so reach the app
-  through an ssh tunnel rather than a LAN address
+  `mic take` — no transcoding anywhere, ComfyUI reads the uploaded bytes as they are
+* **keeping a recording**: the voice chip carries **💾 save on this machine** (copies
+  into `recordings/`, which `ltx25 clean` never touches) and **⤓ download** to the
+  device you are on. A mic take is saved automatically and the button turns into a
+  green **✓** with the folder in its tooltip; saving the same take twice creates a
+  second copy instead of overwriting. Uploaded filenames are preserved, so a take
+  stays recognisable (`20261201-152438-voice-take.wav`)
+* **the mic needs a trusted origin**: browsers only expose `getUserMedia` on
+  `localhost`/`https`, so on `http://192.168.178.30:8899` the record button is
+  **disabled with the reason shown**, not a mystery failure — open
+  `http://127.0.0.1:8899` on the machine itself, tunnel it
+  (`ssh -L 8899:127.0.0.1:8899 <box>` then open localhost), or serve over https.
+  Voice picker and file drop still work from any device
 * **▶ Hear this voice** synthesises the typed sentence and puts it in that strip,
   so you can listen before any GPU time is spent — and Render then **reuses that
   exact audio** instead of synthesising again (editing the text, voice or language
@@ -742,6 +752,7 @@ Hugging Face hub cache.
 | `LTX25_GUI_BIND` | bind address; `0.0.0.0` opens the local network (same as `--lan`) |
 | `LTX25_GUI_TOKEN` | token required from non-loopback clients (`--token` beats it) |
 | `LTX25_OUTPUT_DIR` | where clips land (default `<repo>/renders`) |
+| `LTX25_RECORDINGS_DIR` | where kept voice takes go (default `<repo>/recordings`) |
 | `LTX25_CONNECT_TIMEOUT` | engine liveness timeout (default 4 s) |
 | `LTX25_TTS_URL` | TTS server for `--say` (default `http://127.0.0.1:8000`) |
 | `LTX25_TTS_START` | script used to start that server (default `~/.hermes/scripts/start_chatterbox.sh`) |
@@ -753,6 +764,7 @@ Dropped photos, mic takes and voice previews accumulate under `.ltx25/`:
 
 | folder | holds |
 |---|---|
+| `recordings/` | **kept** voice takes (`💾`) — durable, never pruned |
 | `.ltx25/uploads/` | images, audio files and mic recordings the browser sent |
 | `.ltx25/tts/` | synthesised previews from **Hear this voice** / `--say` |
 | `.ltx25/logs/` | engine logs written by `ltx25 serve` |
@@ -798,6 +810,8 @@ tree above. All git-ignored.
 | another device gets **401 / "token required"** | paste the token printed by `ltx25 gui --lan`; lost it? restart the front end or start it with `--token <yours>` — loopback always works without one |
 | phone connects but thumbnails or sound are missing | the cookie was blocked (private browsing); reopen the `?token=…` URL in a normal tab |
 | `serve --lan` refuses to start | it demands `--yes`: ComfyUI has no auth, so that opens queue, interrupt and file reads to the whole LAN |
+| **● Record from mic is greyed out** | expected on a plain `http://<lan-ip>` address: browsers only give a microphone to `localhost`/`https`. Use `http://127.0.0.1:8899` on the machine, `ssh -L 8899:127.0.0.1:8899 <box>`, or https; meanwhile the voice picker and file drop work |
+| recorded but want the file | **✓ / 💾** on the voice chip copies it to `recordings/`; **⤓** downloads it to the device you are on |
 | mic button does nothing / says unavailable | browsers block `getUserMedia` off `localhost`/`https` — open `http://localhost:8899` through `ssh -L 8899:127.0.0.1:8899 <this-box>`, and check the OS microphone permission for the browser |
 | `--say` produced almost nothing | the TTS model lost RAM to a warm ComfyUI: `curl -X POST http://127.0.0.1:8000/restart_server`, free RAM, retry (the app already retries once) |
 | `a2v` clip is 1 frame shorter than the audio | intentional: length rounds to `8n+1` frames, and the tail of the waveform is cut, not the head — trim with `--audio-start` if the first syllable matters |
@@ -813,7 +827,7 @@ engine's own validation message verbatim.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests        # 137 tests, no third-party deps
+python3 -m unittest discover -s tests        # 140 tests, no third-party deps
 ./bin/ltx25 preview -p "…" --dry-run         # graph digest + JSON to stdout
 pip install -e .                             # optional: `ltx25` on PATH (verified)
 ```

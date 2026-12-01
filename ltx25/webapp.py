@@ -397,7 +397,12 @@ if(location.hash)document.getElementById('t').value=decodeURIComponent(location.
             if not f:
                 return self.json({"error": "not found"}, 404)
             ctype = mimetypes.guess_type(str(f))[0] or "application/octet-stream"
-            return self._send(200, f.read_bytes(), ctype)
+            extra = {}
+            if q.get("download"):
+                # force a save dialog; the name is the file's own, never the query
+                name = re.sub(r"[^A-Za-z0-9._-]", "_", f.name)[:120]
+                extra["Content-Disposition"] = f'attachment; filename="{name}"'
+            return self._send(200, f.read_bytes(), ctype, extra)
         if path == "/favicon.ico":
             return self._send(204, b"")
         return self.json({"error": "not found"}, 404)
@@ -427,6 +432,8 @@ if(location.hash)document.getElementById('t').value=decodeURIComponent(location.
             return self.api_upload()
         if path == "/api/say":
             return self.api_say()
+        if path == "/api/save":
+            return self.api_save()
         if path == "/api/tts":                       # POST {action:"start"}
             return self.api_tts()
         return self.json({"error": "not found"}, 404)
@@ -499,6 +506,38 @@ if(location.hash)document.getElementById('t').value=decodeURIComponent(location.
         label = s.prompt[:60] or (f"audio {Path(s.audio_source).name}" if s.audio_source else s.mode)
         job = JOBS.submit(s, self.host, label=label, pending_say=pending_say)
         return self.json(job.public())
+
+    def api_save(self) -> None:
+        """Keep a recording or a dropped take out of the scratch pile.
+
+        Uploads live in `.ltx25/uploads`, which `ltx25 clean` prunes; copying here
+        makes a take the user recorded actually durable. Only files inside the
+        scratch dirs can be saved, so this cannot be pointed at arbitrary paths.
+        """
+        b = self._body()
+        raw = str(b.get("path") or "")
+        src = scratch_file(raw)
+        if src is None:
+            return self.json({"error": "only uploaded recordings can be saved, and that "
+                                       "file is no longer here"}, 400)
+        dest_dir = config.recordings_dir()
+        # the upload already stamped the name; do not stack a second timestamp on it
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", src.stem)[:48] or "take"
+        stem = re.sub(r"^(mic-)?\d{8}-?\d{6}-?", "", stem) or "take"
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest = dest_dir / f"{stamp}-{stem}{src.suffix.lower()}"
+        n = 0
+        while dest.exists():
+            n += 1
+            dest = dest_dir / f"{stamp}-{stem}-{n}{src.suffix.lower()}"
+        try:
+            shutil.copyfile(src, dest)
+        except OSError as e:
+            return self.json({"error": f"could not save: {e}"}, 500)
+        return self.json({"path": str(dest), "name": dest.name,
+                          "mib": round(dest.stat().st_size / 1048576, 2),
+                          "dir": str(dest_dir),
+                          "url": "/media?path=" + parse.quote(str(dest))})
 
     def api_say(self) -> None:
         """Synthesize speech so the browser can hear it before any GPU time is spent.
@@ -576,7 +615,14 @@ if(location.hash)document.getElementById('t').value=decodeURIComponent(location.
                                        f"(use {', '.join(sorted(AUDIO_EXTS))})"}, 400)
         up = config.tmp_dir() / "uploads"
         up.mkdir(parents=True, exist_ok=True)
-        dest = up / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}{suffix}"
+        # keep what the caller called it, so saved takes are recognisable later
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(filename or "").stem)[:32].strip("-.")
+        stem = stem or uuid.uuid4().hex[:6]
+        dest = up / f"{time.strftime('%Y%m%d-%H%M%S')}-{stem}{suffix}"
+        dup = 1
+        while dest.exists():
+            dup += 1
+            dest = up / f"{time.strftime('%Y%m%d-%H%M%S')}-{stem}-{dup}{suffix}"
         dest.write_bytes(data)
         out = {"path": str(dest), "name": dest.name, "kind": "audio" if audio else "image",
                "mib": round(len(data) / 1048576, 2),
@@ -601,6 +647,26 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 # .webm is what the browser's microphone produces (MediaRecorder/opus); ComfyUI's
 # LoadAudio decodes it, so the bytes are stored and muxed exactly as uploaded.
 AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".webm"}
+
+
+def scratch_file(raw: str) -> Path | None:
+    """A real file inside the scratch dirs, or None. Refuses traversal and symlinks."""
+    if not raw:
+        return None
+    try:
+        p = Path(raw).expanduser()
+        if p.is_symlink() or not p.is_file():
+            return None
+        p = p.resolve()
+    except (OSError, ValueError):
+        return None
+    for root in config.scratch_dirs():
+        try:
+            p.relative_to(root.resolve())
+            return p
+        except ValueError:
+            continue
+    return None
 
 
 def media_duration(path: Path) -> float:
@@ -654,7 +720,7 @@ def parse_multipart(raw: bytes, boundary: bytes) -> dict:
 
 
 def media_roots() -> list[Path]:
-    roots = [config.output_dir(), config.tmp_dir() / "uploads"]
+    roots = [config.output_dir(), config.recordings_dir(), *config.scratch_dirs()]
     out = config.comfy_dir() / "output"
     if out.exists():
         roots.append(out)

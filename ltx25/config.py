@@ -106,6 +106,22 @@ def output_dir() -> Path:
     return Path(p).expanduser().resolve() if p else (REPO_ROOT / "renders").resolve()
 
 
+def recordings_dir() -> Path:
+    """Durable home for voice recordings the user chose to keep.
+
+    Deliberately outside the `.ltx25` scratch tree, which `ltx25 clean` prunes.
+    """
+    p = os.environ.get("LTX25_RECORDINGS_DIR")
+    d = Path(p).expanduser().resolve() if p else (REPO_ROOT / "recordings").resolve()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def scratch_dirs() -> list[Path]:
+    """Uploads and voice previews: temporary, safe to prune."""
+    return [tmp_dir() / "uploads", tmp_dir() / "tts"]
+
+
 def tmp_dir() -> Path:
     p = REPO_ROOT / ".ltx25"
     p.mkdir(parents=True, exist_ok=True)

@@ -11,6 +11,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -143,7 +144,77 @@ class LiveFrontEnd(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("nothing to say", json.loads(body)["error"])
 
-    def test_upload_rejects_a_non_media_file(self):
+    def test_a_recording_can_be_kept_out_of_the_scratch_pile(self):
+        # a take uploaded into .ltx25/uploads, then saved into recordings/
+        up = Path(__file__).resolve().parents[1] / ".ltx25" / "uploads"
+        up.mkdir(parents=True, exist_ok=True)
+        take = up / "mic-20261201T120000.webm"
+        take.write_bytes(b"\x1a\x45\xdf\xa3 fake recording bytes")
+        made = []
+        try:
+            status, body = self.post("/api/save", {"path": str(take)})
+            d = json.loads(body)
+            self.assertEqual(status, 200, d)
+            saved = Path(d["path"])
+            made.append(saved)
+            self.assertTrue(saved.is_file())
+            self.assertIn("recordings", str(saved))
+            self.assertIn("mic-20261201T120000", saved.name)
+            self.assertEqual(saved.read_bytes(), take.read_bytes())
+            # saving the same take twice must not clobber, nor crash
+            status2, body2 = self.post("/api/save", {"path": str(take)})
+            d2 = json.loads(body2)
+            self.assertEqual(status2, 200, d2)
+            made.append(Path(d2["path"]))
+            self.assertNotEqual(d2["path"], str(saved))
+            self.assertTrue(Path(d2["path"]).is_file())
+        finally:
+            take.unlink(missing_ok=True)
+            for p in made:
+                p.unlink(missing_ok=True)
+
+    def test_save_refuses_anything_outside_the_scratch_dirs(self):
+        for bad in ("/etc/passwd", str(Path(__file__).resolve()), "", "/tmp/nope.webm"):
+            status, body = self.post("/api/save", {"path": bad})
+            self.assertEqual(status, 400, bad)
+            self.assertIn("only uploaded recordings", json.loads(body)["error"])
+
+    def test_save_refuses_a_symlink_escape(self):
+        up = Path(__file__).resolve().parents[1] / ".ltx25" / "uploads"
+        up.mkdir(parents=True, exist_ok=True)
+        link = up / "sneaky.webm"
+        link.symlink_to("/etc/passwd")
+        try:
+            status, body = self.post("/api/save", {"path": str(link)})
+            self.assertEqual(status, 400)
+        finally:
+            link.unlink(missing_ok=True)
+
+    def test_media_download_param_forces_an_attachment(self):
+        up = Path(__file__).resolve().parents[1] / ".ltx25" / "uploads"
+        up.mkdir(parents=True, exist_ok=True)
+        f = up / "take.wav"
+        f.write_bytes(b"RIFF" + b"\0" * 40)
+        try:
+            q = urllib.parse.quote(str(f))
+            try:
+                with urllib.request.urlopen(f"{self.base}/media?path={q}&download=1",
+                                            timeout=20) as r:
+                    cd = r.headers.get("Content-Disposition", "")
+            except urllib.error.HTTPError as e:
+                cd = e.headers.get("Content-Disposition", "")
+                e.close()
+            self.assertIn("attachment", cd)
+            self.assertIn("take.wav", cd)
+            # the query cannot dictate the filename
+            try:
+                urllib.request.urlopen(f"{self.base}/media?path={q}&download=../../evil",
+                                       timeout=20)
+            except urllib.error.HTTPError as e:
+                self.assertNotIn("evil", e.headers.get("Content-Disposition", ""))
+                e.close()
+        finally:
+            f.unlink(missing_ok=True)
         raw, boundary = multipart({}, {"image": ("evil.exe", b"MZ\x00\x01")})
         status, body = self.post("/api/upload", raw=raw,
                                  ctype=f"multipart/form-data; boundary={boundary}")
