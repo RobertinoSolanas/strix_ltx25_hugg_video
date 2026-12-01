@@ -207,6 +207,13 @@ def spec_from_payload(b: dict) -> tuple[specs.RenderSpec, dict | None]:
     if mode in ("i2v", "flf2v") and not s.image:
         raise ValueError("this mode needs a start image")
 
+    # A2V has no last-frame guide in the official workflow: accepting it and then
+    # ignoring it would silently render something different from what was asked.
+    if mode == "a2v" and b.get("last_frame_path"):
+        raise ValueError("voice mode takes one start frame only - a last frame is not "
+                         "part of the audio-driven pipeline (use first+last mode, which "
+                         "generates its own audio, or keep one start frame plus voice)")
+
     pending_say = None
     if mode == "a2v":
         text = (b.get("say") or "").strip()

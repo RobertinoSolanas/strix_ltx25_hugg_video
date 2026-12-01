@@ -329,6 +329,10 @@ class RenderSpec:
             e.append(f"mode {self.mode} needs a first frame (--image)")
         if self.mode == "a2v" and not self.audio_source:
             e.append("mode a2v needs an audio file (--audio-file)")
+        if self.mode == "a2v" and self.last_frame:
+            # the official audio-driven pipeline has no end-frame guide - refuse
+            # rather than quietly render something else
+            e.append("mode a2v has no last frame (one start frame plus the audio)")
         if self.mode == "a2v" and self.audio_source and not Path(self.audio_source).expanduser().is_file():
             e.append(f"audio file not found: {self.audio_source}")
         if self.mode == "a2v" and self.audio_duration is not None and self.audio_duration <= 0:

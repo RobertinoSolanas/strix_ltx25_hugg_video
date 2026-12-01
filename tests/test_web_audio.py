@@ -5,7 +5,7 @@ import unittest
 import tempfile
 from pathlib import Path
 
-from ltx25 import specs
+from ltx25 import graph, specs
 from ltx25.webapp import (AUDIO_EXTS, IMAGE_EXTS, media_duration, parse_multipart,
                           spec_from_payload)
 
@@ -55,6 +55,39 @@ class Payload(unittest.TestCase):
             spec_from_payload(base(say="hi", audio_path="/tmp/x.wav"))
         with self.assertRaises(ValueError):
             spec_from_payload(base())
+
+    def test_voice_and_picture_together_is_the_supported_pair(self):
+        """The headline case: a face that speaks a given track."""
+        if not have_ffmpeg:
+            self.skipTest("ffmpeg not installed")
+        f = wav(2.0)
+        try:
+            s, pending = spec_from_payload(base(audio_path=str(f), image_path="/tmp/face.png"))
+            self.assertIsNotNone(s.image)
+            self.assertEqual(s.audio_source, str(f))
+            self.assertIsNone(pending)
+            g = graph.build(s, image_ref="ltx25/face.png", audio_ref="ltx25/take.wav")
+            cls = [n["class_type"] for n in g.values()]
+            for needed in ("LoadImage", "LTXVPreprocess", "LTXVImgToVideoInplace",
+                           "LoadAudio", "LTXVAudioVAEEncode", "SetLatentNoiseMask"):
+                self.assertIn(needed, cls)
+        finally:
+            f.unlink(missing_ok=True)
+
+    def test_last_frame_with_voice_is_refused_not_ignored(self):
+        # the audio-driven pipeline has no end-frame guide; silently dropping it
+        # would render something different from what was asked for
+        with self.assertRaises(ValueError) as ctx:
+            spec_from_payload(base(say="hi", image_path="/tmp/a.jpg",
+                                   last_frame_path="/tmp/b.jpg"))
+        self.assertIn("last frame", str(ctx.exception))
+
+    def test_last_frame_with_voice_is_refused_by_the_spec_too(self):
+        s = specs.build("draft", prompt="x")
+        s.mode = "a2v"
+        s.audio_source = "/tmp/a.wav"
+        s.last_frame = "/tmp/b.jpg"
+        self.assertTrue(any("last frame" in p for p in s.validate()))
 
     def test_a2v_rejects_a_missing_file(self):
         with self.assertRaises(ValueError) as ctx:
