@@ -67,6 +67,8 @@ are in [Start here: the two servers](#start-here-the-two-servers).
 [Start here: the short version](#start-here--the-short-version) ·
 [Start here: the two servers](#start-here-the-two-servers) ·
 [Quick start](#quick-start-recipes) ·
+[Speech in the video](#speech-in-the-video--audio-as-a-source) ·
+[Memory & stalls](#memory-and-why-renders-stall) ·
 [CLI reference](#cli-reference) ·
 [Browser app](#browser-app) ·
 [Python API](#python-api) ·
@@ -236,6 +238,11 @@ warm window light, soft café ambience with cups clinking" -d 5 -o clip.mp4
 # first frame → last frame
 ./bin/ltx25 flf2v -i start.jpg --last-frame end.jpg -p "Steady pan right; steam keeps rising" -d 4
 
+# make a face say a sentence in a chosen voice, all local (see "Speech in the video")
+./bin/ltx25 voices
+./bin/ltx25 a2v --say "Hello. This voice was synthesised on my own machine." \\
+    --voice Gianna.wav -i portrait.jpg -p "portrait speaking to camera" -o speak.mp4
+
 # portrait 9:16 at 0.4 MP, silent, one pass
 ./bin/ltx25 t2v -p "…" --aspect 9:16 --megapixels 0.4 --no-audio --no-refine
 
@@ -268,6 +275,116 @@ Output goes to `renders/<timestamp>_<prompt-slug>_<WxH>_<frames>f.mp4`, plus:
 
 ---
 
+## Speech in the video — audio as a source
+
+Want a person in frame saying **exact words** in an **original voice**? Do not let
+the model invent the speech: give it the audio and make the picture fit.
+
+```
+text ─► TTS in your voice ─► audio tokens FROZEN ─► LTX-2.5 video ─► mp4
+           (Chatterbox)         (noise mask = 0)      (lips follow)   └─ the ORIGINAL
+                                                                    waveform is muxed in
+```
+
+```bash
+# 1. audio you already have
+./bin/ltx25 a2v -a take.wav -i portrait.jpg -p "head-and-shoulders portrait speaking to \
+camera, natural lip movement, subtle nodding, soft key light" -o speak.mp4
+
+# 2. or let the local TTS server speak it in a cloned voice
+./bin/ltx25 voices                      # reference voices the server can clone from
+./bin/ltx25 a2v --say "Guten Tag, schon dass du da bist." --voice user_mixed.wav \
+    --language de -i portrait.jpg -p "portrait speaking to camera, natural lips" -o de.mp4
+
+# trim the source: skip 2 s, use 6 s (the clip length follows the audio)
+./bin/ltx25 a2v -a interview.wav --audio-start 2 --audio-duration 6 -i face.jpg -p "…"
+
+# no image is fine - the audio alone drives the scene
+./bin/ltx25 a2v -a song.mp3 -p "rain on a neon street, reflections ripple, slow push-in"
+```
+
+| flag | meaning |
+|---|---|
+| `-a`, `--audio-file` | wav/mp3/ogg driving the video (exclusive with `--say`) |
+| `--say "text"` | synthesize the speech first via the local TTS server |
+| `--voice FILE` | reference-audio filename to clone (see `ltx25 voices`) |
+| `--language de` | passed to the TTS server |
+| `--tts-url` | TTS address (default `http://127.0.0.1:8000`, env `LTX25_TTS_URL`) |
+| `--audio-start` / `--audio-duration` | trim the source; sets the clip length |
+| `-i`, `--image` | optional first frame (the face that speaks) |
+
+### How it works — and what is guaranteed
+
+Follows Lightricks' official **`LTX-2.5_A2V_Two_Stage_Distilled`** workflow,
+rebuilt from comfy-core nodes: the audio is encoded with the audio VAE and those
+tokens get a **zero noise mask**, so they are never noised in either stage —
+diffusion runs on the video tokens only, against frozen audio. Stage 2 re-feeds
+the **original** frozen tokens (not stage 1's output), and the container gets the
+**original trimmed waveform**, never a VAE reconstruction.
+
+So the words and the voice cannot drift: they *are* the input. Measured here
+(Gianna.wav, 9.7 s public sample voice, and a synthetic portrait — no real person
+was put in anyone's mouth):
+
+| check | result |
+|---|---|
+| audio preserved | mean level −17.1 dB (input −17.0 dB); 9.708 s vs 9.729 s input |
+| words intact (ASR of the mp4 track, faster-whisper) | *“This voice was synthesized on my own machine and the model is moving my mouth to match every word.”* — 18/19 words; only the leading “hello” lost to the `8n+1` frame rounding |
+| mouth really moves | mouth-region motion **8.75 vs 6.67** for the same seed/prompt driven by **silence** (+31 %), while collar motion stayed equal (10.33 vs 10.17) — the gain is mouth-specific, not camera drift |
+| visemes | a 6 fps mouth montage shows closed → parted → teeth → rounded shapes across consecutive frames |
+
+**Not proven: frame-accurate sync.** Motion-energy vs loudness correlated poorly
+(r ≈ 0.05, no better than control boxes), which says more about that crude metric
+than about the model — judge the eye test yourself, and prefer `--preset standard`
+(0.3 MP `draft` softens mouths). The A2V template also lists decode tile recipes
+(`512/64/128/32`, `768/192/128/32`, …) worth trying for sharper faces.
+
+Ethics, concretely: a cloned voice + a real person's face is a deepfake waiting to
+happen. Use your own voice and your own or synthetic faces, get consent for
+anything else, and label synthetic video when anyone else sees it.
+
+### Other audio routes
+
+| want | route | status here |
+|---|---|---|
+| speech in *your* voice, exact words | TTS (Chatterbox clone) → `a2v` | **works — implemented above** |
+| a *generated* voice matching a person | comfy-core `LTXVReferenceAudio` (~5 s reference, identity-guidance) on a normal i2v | node present; the words then come from the model, so not for exact scripts |
+| dub an **existing video** to new audio | Lightricks **IC-LoRA Dub-It** (`LTX-2.3-22b-IC-LoRA-DubIt`; file already in `~/Downloads`) per `LTX-2.3_ICLoRA_DubIt_Two_Stage_Distilled.json` | needs the `ComfyUI-LTXVideo` custom pack (`LTXAddVideoICLoRAGuide`, `LTXVSetAudioRefTokens`, `LTXICLoRALoaderModelOnly`), not installed in the running ComfyUI — not wired up yet |
+| audio-only generation (T2A) | `LTX-2.5_T2A_Single_Stage_Distilled` + `LTXVAudioOnlyModel` | custom-pack territory |
+
+### TTS server on this machine
+
+`--say` talks to Chatterbox on `http://127.0.0.1:8000`, starting it through
+`~/.hermes/scripts/start_chatterbox.sh` if it is down (override with
+`LTX25_TTS_START`). The lessons baked into `ltx25/tts.py`: health is `GET /`
+(there is **no** `/health`); text over ~700 characters is split at sentence
+boundaries and stitched with ffmpeg; a near-empty response means the model lost
+RAM, so it retries once after `POST /restart_server`. That server binds
+`0.0.0.0:8000` with no auth, so it is reachable from your LAN — consider
+firewalling it.
+
+---
+
+## Memory, and why renders stall
+
+LTX-2.5 int8 pages in roughly **37 GiB** (20 GiB transformer + 14 GiB encoder +
+VAEs/upscaler). Two situations look identical in `free`, and only one is safe:
+
+| engine state | free RAM that is fine |
+|---|---|
+| already holds this render's weights | a few GiB |
+| just started, or evicted them | needs the full ~37 GiB, otherwise the loader thrashes swap: GPU sits at **0 %** and the job never finishes |
+
+That second case happened while writing this: ComfyUI with
+`--disable-smart-memory` was holding ~89 GiB, a render arrived, and it stalled
+until the client's 5400 s timeout. The guard (`--min-free-gib`, default 16) now
+asks the engine how much it has resident and demands ~1.2× the weight budget when
+it holds nothing; if that is not met it first tries `POST /free` to release the
+cache, then refuses with concrete options (close other GPU users, `--preset
+draft`, `--no-refine`, or `--min-free-gib 0` to accept the risk).
+
+---
+
 ## CLI reference
 
 ```
@@ -279,6 +396,8 @@ ltx25 <command> [options]        (or ./bin/ltx25, or `pip install -e .` → ltx2
 | `t2v` | text → video |
 | `i2v` | photo → video (`-i/--image` required) |
 | `flf2v` | first + last frame → video (`-i`, `--last-frame`) |
+| `a2v` | **audio → video**: the track drives the picture and is muxed in unchanged (`-a` file or `--say` text, optional `-i` face) |
+| `voices` | list reference voices the local TTS server can clone |
 | `preview` | print the graph digest and full API JSON; no GPU, no engine needed |
 | `doctor` | GPU/ROCm facts, engine status, weight inventory, paths |
 | `models` | every LTX-2.5 file on disk vs the HF repo's list; `--json` |
@@ -382,6 +501,7 @@ Other entry points, all importable:
 | `engine` | `start()`, `stop()`, `status()`, `ensure()`, `pids_on_port()`, `read_log()` |
 | `modelzoo` | `inventory()`, `resolve_names()`, `missing_required()`, `download_command()`, `report()` |
 | `verify` | `ffprobe()`, `contact_sheet()` |
+| `tts` | `synthesize(text, voice=…)`, `voices()`, `up()`, `start()`, `split_for_tts()` |
 
 ---
 
@@ -412,6 +532,12 @@ decode
 `flf2v` follows its own official template: one full-resolution pass with
 `LTXVAddGuide` at `frame_idx 0` and `-1` chained, then `LTXVCropGuides` before
 decode (the guide frames are conditioning, not output — their LATENT is slot 2).
+
+`a2v` keeps this shape but swaps the audio side: instead of an empty audio latent
+and an audio-VAE decode, the input file is encoded and **frozen** with a zero
+noise mask (re-fed unchanged into stage 2), plain `CFGGuider` replaces the dual
+guidance, and `CreateVideo` receives the original waveform. See
+[Speech in the video](#speech-in-the-video--audio-as-a-source).
 
 ### Where the design comes from
 
@@ -478,6 +604,9 @@ unified, ROCm 7.2.4, ComfyUI 0.46.0, int8 weights, audio on:
 
 | render | output | GPU time |
 |---|---|---|
+| `a2v -d…` 9.7 s speech + portrait, draft | 704×384 · 233f | 302 s |
+| `a2v` 3 s, no image, draft (cold engine) | 704×384 · 73f | 94 s |
+| `a2v --say` 6.7 s (TTS + render, warm) | 704×384 · 161f | 115 s (TTS ~19 s of it) |
 | **first render after `serve`** (weights load) | 704×384 · 49f | **77 s** |
 | `t2v -d 2 --preset draft`, fresh seed | 704×384 · 49f | 39 s |
 | `t2v -d 1 --no-audio --no-refine` | 704×384 · 25f, no audio stream | 30 s |
@@ -541,6 +670,8 @@ Hugging Face hub cache.
 | `LTX25_GUI_PORT` | front-end port (default 8899) |
 | `LTX25_OUTPUT_DIR` | where clips land (default `<repo>/renders`) |
 | `LTX25_CONNECT_TIMEOUT` | engine liveness timeout (default 4 s) |
+| `LTX25_TTS_URL` | TTS server for `--say` (default `http://127.0.0.1:8000`) |
+| `LTX25_TTS_START` | script used to start that server (default `~/.hermes/scripts/start_chatterbox.sh`) |
 | `HSA_ENABLE_SDMA`, `HSA_XNACK` | set by the app for the engine; see [servers](#1-start-the-gpu-engine) |
 
 State that the app writes: `renders/` (clips + sidecars), `.ltx25/logs/`
@@ -569,7 +700,10 @@ browser). All git-ignored.
 | clip is shorter than requested | durations round to `8n+1` frames; `preview` shows the exact frame count and duration |
 | `flf2v` barely moves | measured here: a 12 % crop shift produced a *gentle* drift and slight mutation of small objects. Keep the frame pair close, use `--preset standard`, expect interpolation rather than a choreographed camera move |
 | face/detail soft in `draft` | expected: draft is 0.3 MP with one refine step. Re-render `--preset standard` with the same seed |
+| render hangs with **no** `step x/y` lines, GPU at 0 % | memory starvation: the loader is thrashing swap. `free -g`, close other GPU users, `./bin/ltx25 serve --stop && ./bin/ltx25 serve`; the `--min-free-gib` guard is meant to refuse before this (see [Memory](#memory-and-why-renders-stall)) |
 | engine died mid-render | `./bin/ltx25 doctor --engine-log` or `./bin/ltx25 log -n 100`, then `./bin/ltx25 serve` |
+| `--say` produced almost nothing | the TTS model lost RAM to a warm ComfyUI: `curl -X POST http://127.0.0.1:8000/restart_server`, free RAM, retry (the app already retries once) |
+| `a2v` clip is 1 frame shorter than the audio | intentional: length rounds to `8n+1` frames, and the tail of the waveform is cut, not the head — trim with `--audio-start` if the first syllable matters |
 | want to stop the current job | `./bin/ltx25 cancel` (or the button in the app); `--clear-pending` for the queue |
 | first step takes minutes | normal for the first job after a start: the transformer is being paged in from NVMe |
 
@@ -582,7 +716,7 @@ engine's own validation message verbatim.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests        # 64 tests, no third-party deps
+python3 -m unittest discover -s tests        # 81 tests, no third-party deps
 ./bin/ltx25 preview -p "…" --dry-run         # graph digest + JSON to stdout
 pip install -e .                             # optional: `ltx25` on PATH (verified)
 ```
@@ -597,6 +731,7 @@ ltx25/comfy.py           HTTP client, step progress via a stdlib websocket, uplo
 ltx25/engine.py          engine lifecycle (start/stop/status), ROCm env, listener PIDs
 ltx25/render.py          orchestration: preflight → upload → submit → wait → fetch → gate
 ltx25/verify.py          ffprobe gate + contact sheet
+ltx25/tts.py             text -> speech on the local Chatterbox server (--say)
 ltx25/modelzoo.py        HF manifest, local inventory, download command
 ltx25/imageutil.py       PNG/JPEG/WebP/BMP size probing without Pillow
 ltx25/webapp.py          browser front end (stdlib http.server, job threads)
@@ -618,6 +753,8 @@ setting that caused them.
   commercial work, and note it differs from an Apache-style grant.
 * `flf2v` is the weakest path in practice (see the troubleshooting row);
   `t2v`/`i2v` two-stage is the recommended route.
+* `a2v` (audio-driven) and `voices` are CLI-only for now — the browser app still
+  exposes only text / photo / first+last modes.
 * The `ltx-pipelines` and Diffusers paths in the model card are not used here
   and do not work on this GPU stack; only the ComfyUI-native route is supported.
 * The browser front end and the engine have **no authentication** — local

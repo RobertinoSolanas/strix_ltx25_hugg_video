@@ -16,7 +16,8 @@ from __future__ import annotations
 __version__ = "1.0.0"
 MODEL_SOURCE = "https://huggingface.co/Lightricks/LTX-2.5"
 
-from . import config, engine, graph, imageutil, modelzoo, specs, verify  # noqa: E402,F401
+from . import (config, engine, graph, imageutil, modelzoo, specs, tts,
+               verify)  # noqa: E402,F401
 from . import render as render_module  # noqa: F401  (keeps ltx25.render the *module*)
 from .comfy import Comfy, ComfyError  # noqa: E402,F401
 from .render import RenderError, render as render_video  # noqa: E402,F401
@@ -32,5 +33,5 @@ from .render import RenderError, render as render_video  # noqa: E402,F401
 __all__ = [
     "Comfy", "ComfyError", "RenderError", "render_video",
     "config", "engine", "graph", "imageutil", "modelzoo", "render",
-    "specs", "verify", "__version__", "MODEL_SOURCE",
+    "specs", "tts", "verify", "__version__", "MODEL_SOURCE",
 ]

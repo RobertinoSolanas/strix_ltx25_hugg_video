@@ -49,7 +49,8 @@ def _render_args(p: argparse.ArgumentParser) -> None:
     src = p.add_mutually_exclusive_group()
     src.add_argument("-p", "--prompt", help="the shot description")
     src.add_argument("-f", "--prompt-file", help="read the prompt from a file (or - for stdin)")
-    p.add_argument("-d", "--seconds", type=float, default=5.0, help="clip length (default 5)")
+    p.add_argument("-d", "--seconds", type=float, default=None,
+                   help="clip length in seconds (default 5; for a2v the audio length wins)")
     p.add_argument("--fps", type=int, default=None, help="frames per second (preset default 24)")
     p.add_argument("--preset", choices=list(specs.PRESETS), default="standard",
                    help="quality preset (default standard)")
@@ -101,7 +102,8 @@ def _render_args(p: argparse.ArgumentParser) -> None:
 
 
 def spec_from_args(a: argparse.Namespace, mode: str, image: str | None = None,
-                   last_frame: str | None = None) -> specs.RenderSpec:
+                   last_frame: str | None = None,
+                   audio_file: str | None = None) -> specs.RenderSpec:
     prompt = a.prompt or ""
     if a.prompt_file:
         prompt = (sys.stdin.read() if a.prompt_file == "-"
@@ -130,7 +132,8 @@ def spec_from_args(a: argparse.Namespace, mode: str, image: str | None = None,
     s.mode = mode
     s.prompt = prompt
     s.negative = a.negative
-    s.seconds = a.seconds
+    s.seconds = 5.0 if a.seconds is None else a.seconds
+    s.specified_seconds = a.seconds is not None
     s.seed = a.seed
     s.cfg = a.cfg
     s.audio_cfg = a.audio_cfg
@@ -146,11 +149,21 @@ def spec_from_args(a: argparse.Namespace, mode: str, image: str | None = None,
         s.end_strength = a.end_strength
     s.image = image
     s.last_frame = last_frame
+    s.audio_source = audio_file
+    if getattr(a, "audio_start", None) is not None:
+        s.audio_start = a.audio_start
+    if getattr(a, "audio_duration", None) is not None:
+        s.audio_duration = a.audio_duration
+    if mode == "a2v":
+        # the clip length comes from the audio, not from -d, unless -d was given
+        from .render import adopt_audio_length
+        adopt_audio_length(s)
     for attr, val in (("unet", a.unet), ("clip", a.clip), ("video_vae", a.video_vae),
                       ("audio_vae", a.audio_vae), ("upscaler", a.upscaler)):
         if val:
             setattr(s, attr, val)
-    for label, path in (("first frame", image), ("last frame", last_frame)):
+    for label, path in (("first frame", image), ("last frame", last_frame),
+                        ("audio file", audio_file)):
         if path and not Path(path).expanduser().is_file():
             raise ValueError(f"{mode} {label} not found: {path}")
     if a.size:
@@ -168,10 +181,10 @@ def spec_from_args(a: argparse.Namespace, mode: str, image: str | None = None,
 
 
 def cmd_render(a: argparse.Namespace, mode: str, image: str | None = None,
-               last_frame: str | None = None) -> int:
+               last_frame: str | None = None, audio_file: str | None = None) -> int:
     _env_notes()
     try:
-        s = spec_from_args(a, mode, image, last_frame)
+        s = spec_from_args(a, mode, image, last_frame, audio_file)
     except ValueError as e:
         print(f"!! {e}", file=sys.stderr)
         return 2
@@ -211,6 +224,50 @@ def cmd_render(a: argparse.Namespace, mode: str, image: str | None = None,
     if a.json:
         print("RESULT " + json.dumps({**res.meta, "file": str(res.path), "ok": res.ok}))
     return 0 if res.ok else 3
+
+
+def cmd_a2v(a: argparse.Namespace) -> int:
+    """a2v with either a file you already have, or text spoken in a chosen voice."""
+    if not a.audio_file and not a.say:
+        print("!! a2v needs -a/--audio-file or --say \"text\"", file=sys.stderr)
+        return 2
+    if a.audio_file and a.say:
+        print("!! choose one: -a/--audio-file (existing recording) or --say (synthesize)",
+              file=sys.stderr)
+        return 2
+    audio = a.audio_file
+    if a.say:
+        from . import tts
+        out = tts.tmp_dir_path()
+        try:
+            audio = str(tts.synthesize(a.say, out, voice=a.voice, url=a.tts_url or tts.DEFAULT_URL,
+                                       language=a.language,
+                                       on_status=(lambda m: print(m, flush=True) if not a.quiet else None)))
+        except tts.TTSError as e:
+            print(f"!! {e}", file=sys.stderr)
+            return 1
+        if not a.quiet:
+            print(f"voice: {a.voice or 'server default'} -> {audio} "
+                  f"({tts.duration(Path(audio)):.2f}s)", flush=True)
+    return cmd_render(a, "a2v", a.image, None, audio)
+
+
+def cmd_voices(a: argparse.Namespace) -> int:
+    from . import tts
+    url = a.url or tts.DEFAULT_URL
+    if not tts.up(url):
+        print(f"TTS server is not answering on {url}\n"
+              f"  start it:  bash {tts.START_SCRIPT}", file=sys.stderr)
+        return 1
+    got = tts.voices(url)
+    if not got:
+        print(f"no reference voices reported by {url}")
+        return 1
+    print(f"reference voices on {url} ({len(got)}):")
+    for v in got:
+        print(f"  {v}")
+    print('\nuse one with:  ltx25 a2v --say "…" --voice <file>')
+    return 0
 
 
 def cmd_preview(a: argparse.Namespace) -> int:
@@ -389,6 +446,22 @@ def build_parser() -> argparse.ArgumentParser:
                                                           getattr(a, "image", None),
                                                           getattr(a, "last_frame", None)))
 
+    # audio-driven: the picture is generated to fit a spoken track
+    av = sub.add_parser("a2v", help="audio (+ optional photo) → lip-synced video; "
+                                    "the audio itself is kept untouched")
+    _render_args(av)
+    av.add_argument("-a", "--audio-file", help="speech/music to drive the video (wav/mp3/ogg)")
+    av.add_argument("--say", help='synthesize this text instead: "…" (needs the local TTS server)')
+    av.add_argument("--voice", help="TTS reference-audio filename to clone, e.g. user_mixed.wav "
+                                    "(see: ltx25 voices)")
+    av.add_argument("--tts-url", default=None, help="TTS server (default http://127.0.0.1:8000)")
+    av.add_argument("--language", help="TTS language code, e.g. de")
+    av.add_argument("-i", "--image", help="optional first frame (e.g. the face that speaks)")
+    av.add_argument("--audio-start", type=float, default=0.0, help="skip N seconds of the input")
+    av.add_argument("--audio-duration", type=float,
+                    help="use N seconds of the input (default: all of it, max 20)")
+    av.set_defaults(func=cmd_a2v)
+
     pv = sub.add_parser("preview", help="print the graph that would be submitted (no GPU)")
     _render_args(pv)          # same knobs as a real render; nothing is submitted
     pv.add_argument("--mode", choices=["t2v", "i2v", "flf2v"], default="t2v")
@@ -443,6 +516,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help=f"front-end port (default {config.GUI_PORT}, or the next free one)")
     u.add_argument("--no-open", action="store_true", help="do not open a browser")
     u.set_defaults(func=cmd_gui)
+
+    vc = sub.add_parser("voices", help="list reference voices on the local TTS server")
+    vc.add_argument("--url", help="TTS server URL (default http://127.0.0.1:8000)")
+    vc.set_defaults(func=cmd_voices)
 
     v = sub.add_parser("version", help="version and paths")
     v.set_defaults(func=lambda _a: (print(_version()), 0)[1])

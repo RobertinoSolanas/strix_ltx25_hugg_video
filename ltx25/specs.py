@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 import re
 import time
+from pathlib import Path
 from dataclasses import dataclass, field, asdict
 from typing import Any
 
@@ -233,6 +234,7 @@ class RenderSpec:
     prompt: str = ""
     negative: str = NEGATIVE_DEFAULT
     seconds: float = 5.0
+    specified_seconds: bool = False   # a2v: the audio decides the length unless set
     fps: int = 24
     width: int = 1280
     height: int = 736
@@ -243,8 +245,13 @@ class RenderSpec:
     audio_cfg: float = 1.0
     sampler: str = "euler_ancestral"
 
+    # audio conditioning (a2v: the audio drives the picture and is muxed as-is)
+    audio_source: str | None = None   # local wav/mp3/ogg path
+    audio_start: float = 0.0
+    audio_duration: float | None = None
+
     # image conditioning
-    image: str | None = None  # first frame (i2v / flf2v)
+    image: str | None = None  # first frame (i2v / flf2v / a2v)
     last_frame: str | None = None
     strength: float = 0.7  # stage 1, official i2v default
     end_strength: float = 1.0  # stage 2 re-anchor
@@ -320,6 +327,12 @@ class RenderSpec:
             e.append("strength must be within 0..1")
         if self.mode in ("i2v", "flf2v") and not self.image:
             e.append(f"mode {self.mode} needs a first frame (--image)")
+        if self.mode == "a2v" and not self.audio_source:
+            e.append("mode a2v needs an audio file (--audio-file)")
+        if self.mode == "a2v" and self.audio_source and not Path(self.audio_source).expanduser().is_file():
+            e.append(f"audio file not found: {self.audio_source}")
+        if self.mode == "a2v" and self.audio_duration is not None and self.audio_duration <= 0:
+            e.append("--audio-duration must be > 0")
         if self.mode == "flf2v" and not self.last_frame:
             e.append("mode flf2v needs a last frame (--last-frame)")
         if self.refine and self.refine_steps < 1:
@@ -330,6 +343,13 @@ class RenderSpec:
 
     def megapixels(self) -> float:
         return self.width * self.height / 1e6
+
+    @property
+    def audio_length(self) -> float | None:
+        """Seconds of audio actually used (what the clip length follows)."""
+        if self.mode != "a2v":
+            return None
+        return self.audio_duration if self.audio_duration else self.seconds
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)

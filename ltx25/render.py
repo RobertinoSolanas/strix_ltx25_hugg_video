@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -79,9 +80,10 @@ def _ref(upload: dict) -> str:
     return f"{sub}/{name}" if sub else name
 
 
-def upload_inputs(c: Comfy, spec: specs.RenderSpec) -> tuple[str | None, str | None]:
-    first = last = None
-    if spec.mode in ("i2v", "flf2v"):
+def upload_inputs(c: Comfy, spec: specs.RenderSpec) -> tuple[str | None, str | None, str | None]:
+    """Upload conditioning media. Returns (first_frame_ref, last_frame_ref, audio_ref)."""
+    first = last = audio = None
+    if spec.mode in ("i2v", "flf2v", "a2v") and spec.image:
         src = Path(spec.image).expanduser()
         if not src.is_file():
             raise RenderError(f"first frame not found: {src}")
@@ -91,10 +93,86 @@ def upload_inputs(c: Comfy, spec: specs.RenderSpec) -> tuple[str | None, str | N
         if not src.is_file():
             raise RenderError(f"last frame not found: {src}")
         last = _ref(c.upload_image(src))
-    return first, last
+    if spec.mode == "a2v":
+        src = Path(spec.audio_source).expanduser()
+        if not src.is_file():
+            raise RenderError(f"audio file not found: {src}")
+        # LoadAudio lists only input/ in its widget, but resolves subfolder paths
+        audio = _ref(c.upload_image(src))
+    return first, last, audio
 
 
 # ---------------------------------------------------------------------- preflight
+
+
+def audio_length(path: str | Path) -> float:
+    """Seconds of audio in a file (ffprobe)."""
+    import subprocess
+    exe = shutil.which("ffprobe")
+    if not exe:
+        raise RenderError("ffprobe is needed to size the clip from the audio file")
+    out = subprocess.run([exe, "-v", "error", "-show_entries", "format=duration",
+                          "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+                         capture_output=True, text=True, timeout=60)
+    try:
+        return float(out.stdout.strip())
+    except ValueError:
+        raise RenderError(f"could not read the duration of {path}: {out.stdout!r}") from None
+
+
+def adopt_audio_length(spec: specs.RenderSpec) -> None:
+    """a2v: the clip length follows the audio, like the official workflow."""
+    if spec.mode != "a2v" or not spec.audio_source:
+        return
+    total = audio_length(Path(spec.audio_source).expanduser()) - max(0.0, spec.audio_start)
+    if spec.audio_duration:
+        total = min(total, spec.audio_duration)
+    if spec.specified_seconds:                      # -d wins if the user set it
+        total = min(total, spec.seconds)
+    total = max(0.5, min(total, specs.MAX_SECONDS))
+    spec.audio_duration = round(total, 3)
+    spec.seconds = round(total, 3)
+
+
+def selected_weight_gib(spec: specs.RenderSpec) -> float:
+    """Size of the files this render will page in (the real memory demand)."""
+    inv = modelzoo.inventory()
+    total = 0.0
+    for name in (spec.unet, spec.clip, spec.video_vae, spec.audio_vae,
+                 spec.upscaler if (spec.refine and spec.mode != "flf2v") else ""):
+        if not name:
+            continue
+        for w in inv.values():
+            if w.filename == name and w.present:
+                total += w.gib
+                break
+    return total
+
+
+def engine_resident_gib(c: Comfy) -> float:
+    """What the engine already holds on device (0 when it evicted everything)."""
+    try:
+        st = c.system_stats()
+        dev = (st.get("devices") or [{}])[0]
+        return (dev.get("torch_vram_total") or 0) / 1073741824
+    except Exception:
+        return 0.0
+
+
+def make_room(c: Comfy, want_gib: float, on_status: ProgressCB | None = None,
+              wait: float = 25.0) -> float:
+    """Ask the engine to release cached models, then report free RAM again."""
+    say = on_status or (lambda _m: None)
+    try:
+        c.free(unload=True, rest=True)
+    except Exception as e:
+        say(f"could not ask the engine to free memory ({e.__class__.__name__})")
+    deadline = time.time() + wait
+    free = config.free_ram_gib()
+    while time.time() < deadline and free < want_gib:
+        time.sleep(2)
+        free = config.free_ram_gib()
+    return free
 
 
 def preflight(c: Comfy, spec: specs.RenderSpec, min_free_gib: float = 0.0,
@@ -120,14 +198,30 @@ def preflight(c: Comfy, spec: specs.RenderSpec, min_free_gib: float = 0.0,
             "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
         )
     if min_free_gib:
-        # Note: this is *free* RAM, not the model budget - the engine keeps ~90 GiB
-        # of weights resident once warm, and renders fine with ~25 GiB left. The
-        # guard exists to refuse when something else has already eaten the machine.
+        # Two different situations look the same in `free`:
+        #   * the engine still holds this render's weights  -> a few GiB headroom is fine
+        #   * the engine evicted them (or just started)     -> it must page in ~35 GiB
+        # The second one is what wedges a Strix Halo: the loader thrashes swap, the
+        # GPU sits at 0 % and the render never finishes. So ask the engine how much
+        # it already has, and demand the weight budget when it has nothing.
+        say = on_status or (lambda _m: None)
+        resident = engine_resident_gib(c)
+        need = min_free_gib
+        if resident < 8.0:
+            need = max(min_free_gib, 1.2 * selected_weight_gib(spec))
         free = config.free_ram_gib()
-        if free < min_free_gib:
+        if free < need:
+            say(f"{free:.0f} GiB free, this render wants ~{need:.0f} GiB "
+                f"(engine holds {resident:.0f} GiB) - asking ComfyUI to release its cache")
+            free = make_room(c, need, say)
+        if free < need:
             raise RenderError(
-                f"only {free:.0f} GiB RAM available, refusing to start "
-                f"(needs {min_free_gib:.0f} GiB). Close other GPU work or pass --min-free-gib 0."
+                f"only {free:.0f} GiB RAM available; this render wants ~{need:.0f} GiB "
+                f"(weights ~{selected_weight_gib(spec):.0f} GiB, engine resident "
+                f"{resident:.0f} GiB).\n"
+                f"  close other GPU users (TTS server, other ComfyUI instances, browsers)\n"
+                f"  or shrink the job: --preset draft, fewer --megapixels, --no-refine\n"
+                f"  or take the risk: --min-free-gib 0"
             )
     # cheap sanity check that the engine knows these node types at all
     try:
@@ -144,6 +238,9 @@ def preflight(c: Comfy, spec: specs.RenderSpec, min_free_gib: float = 0.0,
         need |= {"LTXVPreprocess", "LTXVImgToVideoInplace"}
     if spec.mode == "flf2v":
         need |= {"LTXVAddGuide", "LTXVCropGuides"}
+    if spec.mode == "a2v":
+        need |= {"LoadAudio", "TrimAudioDuration", "LTXVAudioVAEEncode", "SolidMask",
+                 "SetLatentNoiseMask", "CFGGuider"}
     miss = sorted(n for n in need if n not in have)
     if miss:
         raise RenderError(
@@ -167,6 +264,8 @@ def render(spec: specs.RenderSpec, host: str | None = None, auto_start: bool = T
         # resolved once, so the graph and the sidecar agree on the name
         spec.filename_prefix = specs.default_prefix(spec)
 
+    adopt_audio_length(spec)
+
     moved = snap_to_grid(spec)
     if moved:
         say(f"size snapped {moved[0]}x{moved[1]} -> {spec.width}x{spec.height}: "
@@ -181,20 +280,26 @@ def render(spec: specs.RenderSpec, host: str | None = None, auto_start: bool = T
     res = Result(spec=spec)
 
     if dry_run:
-        first, last = (spec.image, spec.last_frame)
-        res.meta["graph"] = graphmod.build(spec, first, last)
+        # local paths stand in for uploaded names; nothing is submitted anyway
+        res.meta["graph"] = graphmod.build(spec, spec.image, spec.last_frame, spec.audio_source)
         say("dry run: graph built, nothing sent to the GPU")
         return res
 
     t0 = time.time()
     catalog = preflight(c, spec, min_free_gib, say)
 
-    if spec.mode in ("i2v", "flf2v"):
-        say(f"uploading {Path(spec.image).name}"
-            + (f" + {Path(spec.last_frame).name}" if spec.mode == "flf2v" else ""))
-    first, last = upload_inputs(c, spec)
+    media = []
+    if spec.mode in ("i2v", "flf2v", "a2v") and spec.image:
+        media.append(Path(spec.image).name)
+    if spec.mode == "flf2v":
+        media.append(Path(spec.last_frame).name)
+    if spec.mode == "a2v":
+        media.append(f"{Path(spec.audio_source).name} ({spec.audio_length or spec.seconds:.2f}s)")
+    if media:
+        say("uploading " + " + ".join(media))
+    first, last, audio_up = upload_inputs(c, spec)
 
-    g = graphmod.build(spec, first, last)
+    g = graphmod.build(spec, first, last, audio_up)
     if catalog:
         bad = graphmod.check_types(g, catalog)
         if bad:

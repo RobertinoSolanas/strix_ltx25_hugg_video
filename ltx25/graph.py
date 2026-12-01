@@ -78,11 +78,12 @@ class Graph:
 
 
 def build(spec: RenderSpec, image_ref: str | None = None,
-          last_frame_ref: str | None = None) -> dict[str, dict[str, Any]]:
+          last_frame_ref: str | None = None,
+          audio_ref: str | None = None) -> dict[str, dict[str, Any]]:
     """Return the API workflow for `spec`.
 
-    `image_ref` / `last_frame_ref` are the names ComfyUI knows the uploaded
-    files under (what `/upload/image` returned), not local paths.
+    `image_ref` / `last_frame_ref` / `audio_ref` are the names ComfyUI knows the
+    uploaded files under (what `/upload/image` returned), not local paths.
     """
     problems = spec.validate()
     if problems:
@@ -90,8 +91,13 @@ def build(spec: RenderSpec, image_ref: str | None = None,
 
     g = Graph()
     frames = spec.frames
-    audio = bool(spec.audio)
     guides = spec.mode == "flf2v"
+    # a2v: audio is the *source*. The official LTX-2.5 A2V workflow encodes it,
+    # freezes those tokens with a zero noise mask in both stages, and muxes the
+    # original waveform at the end - the audio is never re-generated.
+    from_audio = spec.mode == "a2v"
+    audio = bool(spec.audio) or from_audio
+    with_image = spec.mode in ("i2v", "flf2v") or (from_audio and bool(spec.image))
     # flf2v runs one full-resolution pass (official template); t2v/i2v run the
     # two-stage pipeline, so stage 1 works at half resolution.
     base = (spec.width, spec.height) if (guides or not spec.refine) else spec.stage1_size
@@ -115,7 +121,7 @@ def build(spec: RenderSpec, image_ref: str | None = None,
 
     # ------------------------------------------------------------- first frames
     pre = pre_last = None
-    if spec.mode in ("i2v", "flf2v"):
+    if with_image:
         load = g.add("LoadImage", {"image": image_ref or spec.image or ""}, "First frame")
         pre = g.add("LTXVPreprocess", {"image": Graph.slot(load, 0),
                                        "img_compression": spec.img_compression},
@@ -132,7 +138,7 @@ def build(spec: RenderSpec, image_ref: str | None = None,
                     {"width": base[0], "height": base[1], "length": frames, "batch_size": 1},
                     f"Stage-1 latent {base[0]}x{base[1]}")
     vid1, cond_out = Graph.slot(latent1, 0), cond
-    if spec.mode == "i2v":
+    if spec.mode in ("i2v", "a2v") and pre is not None:
         vid1 = Graph.slot(
             g.add("LTXVImgToVideoInplace", {"vae": Graph.slot(vvae, 0),
                                             "image": Graph.slot(pre, 0),
@@ -157,22 +163,52 @@ def build(spec: RenderSpec, image_ref: str | None = None,
         vid1, cond_out = Graph.slot(g2, 2), g2
 
     lat1 = vid1
-    if audio:
+    alat1 = frozen = trim = None
+    if from_audio:
+        load_a = g.add("LoadAudio", {"audio": audio_ref or spec.audio_source or ""}, "Source audio")
+        dur = float(spec.audio_length or spec.seconds)
+        trim = g.add("TrimAudioDuration",
+                     {"audio": Graph.slot(load_a, 0),
+                      "start_index": float(spec.audio_start), "duration": dur},
+                     f"Trim to {dur:g}s")
+        aenc = g.add("LTXVAudioVAEEncode", {"audio": Graph.slot(trim, 0),
+                                            "audio_vae": Graph.slot(avae, 0)},
+                     "Encode audio to latents")
+        mask = g.add("SolidMask", {"value": 0, "width": 1024, "height": 1024},
+                     "Zero mask = freeze audio tokens")
+        frozen = g.add("SetLatentNoiseMask", {"samples": Graph.slot(aenc, 0),
+                                              "mask": Graph.slot(mask, 0)},
+                       "Freeze audio (untouched in both stages)")
+        audio_latent_ref: Ref = Graph.slot(frozen, 0)
+    elif audio:
         alat1 = g.add("LTXVEmptyLatentAudio", {"audio_vae": Graph.slot(avae, 0),
                                                "frames_number": frames,
                                                "frame_rate": float(spec.fps), "batch_size": 1},
                       "Empty audio latent")
-        concat1 = g.add("LTXVConcatAVLatent", {"video_latent": vid1, "audio_latent": Graph.slot(alat1, 0)},
+        audio_latent_ref = Graph.slot(alat1, 0)
+    else:
+        audio_latent_ref = None
+
+    if audio:
+        concat1 = g.add("LTXVConcatAVLatent", {"video_latent": vid1,
+                                              "audio_latent": audio_latent_ref},
                         "Concat A+V (stage 1)")
         lat1 = Graph.slot(concat1, 0)
-    else:
-        alat1 = None
 
-    guider1 = g.add("LTXVDualCFGGuider", {"model": Graph.slot(unet, 0),
-                                          "positive": Graph.slot(cond_out, 0),
-                                          "negative": Graph.slot(cond_out, 1),
-                                          "video_cfg": spec.cfg, "audio_cfg": spec.audio_cfg},
-                    "CFG guider (stage 1)")
+    def add_guider(label: str) -> Ref:
+        """A2V uses plain CFG (the audio is fixed); generative audio uses dual CFG."""
+        if from_audio:
+            return g.add("CFGGuider", {"model": Graph.slot(unet, 0),
+                                       "positive": Graph.slot(cond_out, 0),
+                                       "negative": Graph.slot(cond_out, 1),
+                                       "cfg": spec.cfg}, label)
+        return g.add("LTXVDualCFGGuider", {"model": Graph.slot(unet, 0),
+                                           "positive": Graph.slot(cond_out, 0),
+                                           "negative": Graph.slot(cond_out, 1),
+                                           "video_cfg": spec.cfg,
+                                           "audio_cfg": spec.audio_cfg}, label)
+
+    guider1 = add_guider("CFG guider (stage 1)")
     cur = g.add("SamplerCustomAdvanced", {
         "noise": g.add("RandomNoise", {"noise_seed": spec.seed}, "Seed"),
         "guider": Graph.slot(guider1, 0),
@@ -181,7 +217,7 @@ def build(spec: RenderSpec, image_ref: str | None = None,
         "latent_image": lat1,
     }, f"Stage 1: {base[0]}x{base[1]} x {frames}f")
 
-    audio_ref = Graph.slot(alat1, 0) if audio else None
+    audio_ref = audio_latent_ref
 
     # --------------------------------------------------------------- stage two
     if spec.refine and not guides:
@@ -190,7 +226,12 @@ def build(spec: RenderSpec, image_ref: str | None = None,
         if audio:
             sep1 = g.add("LTXVSeparateAVLatent", {"av_latent": Graph.slot(cur, 0)},
                          "Split A+V (after stage 1)")
-            video_in, audio_ref = Graph.slot(sep1, 0), Graph.slot(sep1, 1)
+            video_in = Graph.slot(sep1, 0)
+            if not from_audio:
+                # generative audio continues from stage 1; a conditioned track does
+                # not - the official A2V workflow re-feeds the ORIGINAL frozen
+                # tokens so the picture cannot drift away from the source audio
+                audio_ref = Graph.slot(sep1, 1)
         else:
             video_in = Graph.slot(cur, 0)
         upm = g.add("LatentUpscaleModelLoader", {"model_name": spec.upscaler},
@@ -200,7 +241,7 @@ def build(spec: RenderSpec, image_ref: str | None = None,
                                            "vae": Graph.slot(vvae, 0)},
                    f"Upscale latents -> {spec.width}x{spec.height}")
         vid2 = Graph.slot(up, 0)
-        if spec.mode == "i2v":
+        if with_image and spec.mode != "flf2v":
             vid2 = Graph.slot(
                 g.add("LTXVImgToVideoInplace", {"vae": Graph.slot(vvae, 0),
                                                 "image": Graph.slot(pre, 0),
@@ -209,18 +250,14 @@ def build(spec: RenderSpec, image_ref: str | None = None,
                       "Re-anchor first frame (stage 2)"), 0)
         lat2 = vid2
         if audio:
+            # A2V re-uses the ORIGINAL frozen audio tokens, not stage 1's output
             c2 = g.add("LTXVConcatAVLatent", {"video_latent": vid2,
                                               "audio_latent": audio_ref},
                        "Concat A+V (stage 2)")
             lat2 = Graph.slot(c2, 0)
         cur = g.add("SamplerCustomAdvanced", {
             "noise": g.add("RandomNoise", {"noise_seed": spec.seed}, "Seed (refine)"),
-            "guider": g.add("LTXVDualCFGGuider", {"model": Graph.slot(unet, 0),
-                                                  "positive": Graph.slot(cond_out, 0),
-                                                  "negative": Graph.slot(cond_out, 1),
-                                                  "video_cfg": spec.cfg,
-                                                  "audio_cfg": spec.audio_cfg},
-                            "CFG guider (stage 2)"),
+            "guider": add_guider("CFG guider (stage 2)"),
             "sampler": g.add("KSamplerSelect", {"sampler_name": spec.sampler}, "Sampler (refine)"),
             "sigmas": g.add("ManualSigmas", {"sigmas": sigma_string(stage2_sigmas(spec.refine_steps))},
                             "Stage-2 sigmas"),
@@ -254,7 +291,10 @@ def build(spec: RenderSpec, image_ref: str | None = None,
                     "Decode pixels")
 
     mk: dict[str, Any] = {"images": Graph.slot(dec, 0), "fps": float(spec.fps)}
-    if audio_src is not None:
+    if from_audio:
+        # the requested waveform goes straight into the container, unchanged
+        mk["audio"] = Graph.slot(trim, 0)
+    elif audio_src is not None:
         adec = g.add("LTXVAudioVAEDecode", {"samples": audio_src,
                                             "audio_vae": Graph.slot(avae, 0)}, "Decode audio")
         mk["audio"] = Graph.slot(adec, 0)
@@ -340,6 +380,13 @@ def summary(graph: dict[str, dict[str, Any]], spec: RenderSpec) -> str:
         lines.append(f"condition : strength {spec.strength} on {spec.image}"
                      + (f", end_strength {spec.end_strength} on {spec.last_frame}"
                         if spec.mode == "flf2v" else f", re-anchored at {spec.end_strength}"))
+    if spec.mode == "a2v":
+        lines.append(f"audio src : {spec.audio_source}  (start {spec.audio_start:g}s, "
+                     f"{spec.audio_length or spec.seconds:g}s of it, tokens frozen)")
+        lines.append("            the original waveform is muxed into the mp4 - never "
+                     "re-generated, so voice and words are exactly the input")
+        if spec.image:
+            lines.append(f"            first frame {spec.image} (strength {spec.strength})")
     lines.append(f"audio     : {'on' if spec.audio else 'off'} (audio_cfg {spec.audio_cfg})")
     lines.append(f"seed/cfg  : {spec.seed} / video_cfg {spec.cfg}, sampler {spec.sampler}")
     lines.append(f"decode    : {spec.decode} (tile {spec.tile_size}, temporal {spec.temporal_size})")
