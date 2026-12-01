@@ -42,6 +42,8 @@
     cursor:pointer;font:600 13px system-ui;white-space:nowrap
   }
   .tabs button.on{background:var(--accent);color:#150a05}
+  .tabs.small{margin:8px 0 2px}
+  .tabs.small button{padding:7px 8px;font-size:12px}
   label{display:block;font-size:12px;color:var(--ink2);margin:14px 0 6px;letter-spacing:.3px;text-transform:uppercase}
   textarea,input[type=text],select{
     width:100%;background:#0f131a;border:1px solid var(--line);color:var(--ink);
@@ -123,9 +125,40 @@
   <section>
     <div class="card">
       <div class="tabs" id="tabs">
-        <button data-mode="t2v" class="on">Text → Video</button>
-        <button data-mode="i2v">Photo → Video</button>
-        <button data-mode="flf2v">First + Last</button>
+        <button data-mode="t2v" class="on">Text</button>
+        <button data-mode="i2v">Photo</button>
+        <button data-mode="flf2v">First+Last</button>
+        <button data-mode="a2v">Voice</button>
+      </div>
+
+      <div id="audioBox" style="display:none">
+        <label>Spoken audio</label>
+        <div class="tabs small" id="srcTabs">
+          <button data-src="say" class="on">Say this text</button>
+          <button data-src="file">Use my recording</button>
+        </div>
+
+        <div id="sayPane">
+          <textarea id="say" style="min-height:78px" placeholder="Type what the person should say — it is spoken by the local TTS server in the voice you pick, then the video is built around it."></textarea>
+          <div class="grid2">
+            <div><label>Voice</label><select id="voiceSel"></select></div>
+            <div><label>Language</label><input type="text" id="lang" placeholder="auto, e.g. de"></div>
+          </div>
+          <div class="hint" id="ttsNote">checking the speech server…</div>
+        </div>
+
+        <div id="filePane" style="display:none">
+          <div class="drop" id="dropA">drop a voice file (wav · mp3 · ogg) or click to choose</div>
+          <input type="file" id="fileA" accept="audio/*" style="display:none">
+          <div class="grid2">
+            <div><label>Skip (s)</label><input type="text" id="aStart" value="0"></div>
+            <div><label>Use (s)</label><input type="text" id="aDur" placeholder="all"></div>
+          </div>
+        </div>
+
+        <div class="hint">The clip length follows the audio, and <b>the audio itself is
+        muxed in untouched</b> — so the words and the voice are exactly what you supplied.
+        A start frame below is optional (that's the face that speaks).</div>
       </div>
 
       <div id="imgBox" style="display:none">
@@ -142,7 +175,7 @@
       <textarea id="prompt" placeholder="Slow cinematic push-in over the rooftops at golden hour; laundry sways on the line, a dog trots the ledge, distant traffic hums."></textarea>
       <div class="hint">LTX-2.5 wants motion: one sentence without a verb is a wasted sentence. Name the camera move, the subject action, the light, and the sound.</div>
 
-      <label><span class="head"><span>Duration</span><span class="val" id="vDur">5.0 s</span></span></label>
+      <label id="durLabel"><span class="head"><span>Duration</span><span class="val" id="vDur">5.0 s</span></span></label>
       <input type="range" id="dur" min="1" max="20" step="1" value="5">
 
       <div class="grid3">
@@ -232,6 +265,7 @@
 <script>
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 let mode='t2v', imgPath=null, lastPath=null, activeJob=null, poll=null, gallery=[];
+let audioPath=null, audioDur=0, srcKind='say', ttsInfo={up:false,voices:[]};
 const ASPECTS=['16:9','9:16','1:1','4:3','3:4','2.39:1'];
 $('#aspect').innerHTML=ASPECTS.map(a=>`<option${a==='16:9'?' selected':''}>${a}</option>`).join('');
 
@@ -259,17 +293,34 @@ function presetDefaults(){
 }
 function framesFor(sec,fps){ let n=Math.round(sec*fps); n=Math.max(8,Math.floor(n/8)*8); return n+1; }
 function recompute(){
-  const p=presetDefaults(), dur=+$('#dur').value, fps=+$('#fps').value||p.fps||24;
-  $('#vDur').textContent=dur.toFixed(1)+' s';
-  const f=framesFor(dur,fps), mp=p.megapixels||0.9, a=parseAspect($('#aspect').value);
-  const g=($('#refine').checked&&mode!=='flf2v')?64:32;   // x2 latent upscaler needs a 64 grid
+  const p=presetDefaults(), fps=+$('#fps').value||p.fps||24, mp=p.megapixels||0.9;
+  const g=($('#refine').checked&&mode!=='flf2v')?64:32;   // x2 upscaler needs a 64 grid
   const snap=v=>Math.max(g,Math.round(v/g)*g);
-  let w,h;
-  const px=mp*1e6;                       // megapixels -> pixels
-  if(mode!=='t2v'&&imgAspect){ const ar=imgAspect; h=snap(Math.sqrt(px/ar)); w=snap(Math.sqrt(px*ar)); }
-  else { h=snap(Math.sqrt(px/a)); w=snap(Math.sqrt(px*a)); }
-  const steps=(+$('#refine').checked)?(+$('#refine_steps').value||p.refine_steps):0;
-  $('#shape').textContent=`${w}×${h} · ${f}f · ${((f-1)/fps).toFixed(2)}s` + (($('#refine').checked&&mode!=='flf2v')?` · stage1 ${w/2}×${h/2}`:'');
+  const px=mp*1e6;                                       // megapixels -> pixels
+  const a=parseAspect($('#aspect').value);
+  const ar=(mode!=='t2v'&&imgAspect)?imgAspect:a;   // follow the photo, else the dropdown
+  const w=snap(Math.sqrt(px*ar)), h=snap(Math.sqrt(px/ar));
+
+  if(mode==='a2v'){
+    // length comes from the audio, not from the slider
+    const used = audioDur ? Math.min(audioDur, 20) : 0;
+    const f = used ? framesFor(used, fps) : 0;
+    $('#vDur').textContent = used ? used.toFixed(1)+' s · from audio' : 'set by the audio';
+    const have = srcKind==='say' ? ($('#say').value.trim().length>0) : !!audioPath;
+    $('#shape').textContent = (have && f)
+        ? `${w}×${h} · ${f}f · ${((f-1)/fps).toFixed(2)}s`
+        : have ? `${w}×${h} · length known once the speech is synthesised`
+               : `${w}×${h} · add a recording or some text`;
+    $('#shape').title = 'the words and the voice are kept exactly as supplied';
+    window.PLAN={w,h,f,fps,mp,aspect:$('#aspect').value};
+    return;
+  }
+
+  const dur=+$('#dur').value, f=framesFor(dur,fps);
+  $('#vDur').textContent=dur.toFixed(1)+' s';
+  const steps=($('#refine').checked)?(+$('#refine_steps').value||p.refine_steps):0;
+  $('#shape').textContent=`${w}×${h} · ${f}f · ${((f-1)/fps).toFixed(2)}s`
+    + (($('#refine').checked&&mode!=='flf2v')?` · stage1 ${w/2}×${h/2}`:'');
   $('#shape').title=`${f-1} denoise-free frames at ${fps} fps; ${steps} refine steps after the x2 latent upscaler`;
   window.PLAN={w,h,f,fps,mp,aspect:$('#aspect').value};
 }
@@ -279,11 +330,63 @@ function parseAspect(a){ const [x,y]=a.split(':').map(parseFloat); return x/y; }
 $$('#tabs button').forEach(b=>b.onclick=()=>{
   $$('#tabs button').forEach(o=>o.classList.remove('on')); b.classList.add('on');
   mode=b.dataset.mode;
+  $('#audioBox').style.display=mode==='a2v'?'block':'none';
   $('#imgBox').style.display=mode==='t2v'?'none':'block';
   $('#img2wrap').style.display=mode==='flf2v'?'block':'none';
   $('#refine').parentElement.parentElement.style.display=mode==='flf2v'?'none':'flex';
+  // length is decided by the audio in Voice mode
+  $('#dur').disabled = (mode==='a2v');
+  $('#durLabel').style.opacity = (mode==='a2v')?.45:1;
   recompute();
 });
+
+// --------------------------------------------------------- audio source switch
+$$('#srcTabs button').forEach(b=>b.onclick=()=>{
+  $$('#srcTabs button').forEach(o=>o.classList.remove('on')); b.classList.add('on');
+  srcKind=b.dataset.src;
+  $('#sayPane').style.display  = srcKind==='say' ?'block':'none';
+  $('#filePane').style.display = srcKind==='file'?'block':'none';
+  recompute();
+});
+
+$('#dropA').onclick=()=>$('#fileA').click();
+$('#dropA').ondragover=e=>{e.preventDefault();$('#dropA').classList.add('hot')};
+$('#dropA').ondragleave=()=>$('#dropA').classList.remove('hot');
+$('#dropA').ondrop=e=>{e.preventDefault();$('#dropA').classList.remove('hot');
+  if(e.dataTransfer.files[0]) uploadAudio(e.dataTransfer.files[0]);};
+$('#fileA').onchange=e=>{ if(e.target.files[0]) uploadAudio(e.target.files[0]); e.target.value=''; };
+async function uploadAudio(file){
+  const fd=new FormData(); fd.append('audio',file);
+  $('#dropA').innerHTML='<span class="spin"></span> reading audio…';
+  try{
+    const r=await (await fetch('/api/upload',{method:'POST',body:fd})).json();
+    if(r.error) throw new Error(r.error);
+    audioPath=r.path; audioDur=r.duration||0;
+    $('#dropA').innerHTML=`♪ ${esc(r.name)} · <b style="color:var(--ink)">${r.duration}s</b>`;
+    if(srcKind!=='file'){ $$('#srcTabs button').forEach(o=>o.classList.toggle('on',o.dataset.src==='file'));
+      srcKind='file'; $('#sayPane').style.display='none'; $('#filePane').style.display='block'; }
+  }catch(e){ audioPath=null; audioDur=0; $('#dropA').innerHTML='⚠ '+e.message; }
+  recompute();
+}
+
+async function loadVoices(){
+  try{
+    const t=(await (await fetch('/api/tts')).json()); ttsInfo=t||{up:false,voices:[]};
+    const sel=$('#voiceSel');
+    sel.innerHTML=(ttsInfo.voices||[]).map((v,i)=>`<option${i===0?' selected':''}>${v}</option>`).join('')
+      || '<option value="">server default</option>';
+    $('#ttsNote').innerHTML = ttsInfo.up
+      ? `Speech server <b style="color:var(--ok)">ready</b> on ${ttsInfo.url} · ${ttsInfo.voices.length} voice(s) to clone`
+      : ttsInfo.can_start
+        ? `Speech server is down on ${ttsInfo.url} — <a href="#" id="startTts">start it</a>`
+        : `No speech server on ${ttsInfo.url} and no start script found — drop a recording instead`;
+    const link=$('#startTts');
+    if(link) link.onclick=async(ev)=>{ev.preventDefault(); link.textContent='starting…';
+      const r=await (await fetch('/api/tts',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({action:'start'})})).json();
+      if(r.error){ link.textContent='failed — '+r.error.slice(0,60); } else { ttsInfo=r; loadVoices(); }};
+  }catch(e){ $('#ttsNote').textContent='speech server status unavailable'; }
+}
 
 // ------------------------------------------------------------------ uploads
 function wireDrop(el,pick,target){
@@ -314,6 +417,7 @@ async function upload(file,el,pick,target){
 $('#dice').onclick=()=>$('#seed').value=Math.floor(Math.random()*1e15);
 $('#preset').onchange=()=>{ const p=presetDefaults(); $('#refine_steps').value=p.refine_steps; $('#fps').value=p.fps; recompute(); };
 ['dur','aspect','fps','refine','refine_steps'].forEach(id=>$('#'+id).addEventListener('input',recompute));
+['say','aStart','aDur','lang'].forEach(id=>$('#'+id).addEventListener('input',recompute));
 
 $('#go').onclick=async()=>{
   $('#err').textContent='';
@@ -322,9 +426,20 @@ $('#go').onclick=async()=>{
     audio:$('#audio').checked,refine:$('#refine').checked&&mode!=='flf2v',
     negative:$('#negative').value,image_path:imgPath,last_frame_path:lastPath,
     megapixels:presetDefaults().megapixels,refine_steps:+$('#refine_steps').value||undefined};
-  if(mode==='t2v'){ /* no image needed */ }
-  else if(!imgPath){ return fail('Pick a start frame first.'); }
-  if(mode==='flf2v'&&!lastPath){ return fail('flf2v also needs a last frame.'); }
+  if(mode==='a2v'){
+    if(srcKind==='say'){
+      body.say=$('#say').value.trim(); body.voice=$('#voiceSel').value||null;
+      body.language=$('#lang').value.trim()||null;
+      if(!body.say) return fail('Type what should be said, or switch to "Use my recording".');
+      if(!ttsInfo.up) return fail('The speech server is not running — start it above, or drop a recording.');
+    }else{
+      if(!audioPath) return fail('Drop an audio file, or switch to "Say this text".');
+      body.audio_path=audioPath;
+      body.audio_start=parseFloat($('#aStart').value)||0;
+      body.audio_duration=parseFloat($('#aDur').value)||undefined;
+    }
+  } else if(mode!=='t2v' && !imgPath){ return fail('Pick a start frame first.'); }
+  if(mode==='flf2v'&&!lastPath){ return fail('first+last also needs a last frame.'); }
   $('#go').disabled=true;
   const r=await fetch('/api/render',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json();
@@ -393,7 +508,12 @@ async function gallery_$$(){
   });
 }
 
-status(); recompute(); gallery_$$(); setInterval(status,20000);
+status(); loadVoices(); gallery_$$(); setInterval(status,20000);
+
+// deep link: /?mode=a2v opens the Voice tab (after the panels exist and voices loaded)
+const wantMode=new URLSearchParams(location.search).get('mode');
+const wantBtn=$$('#tabs button').find(b=>b.dataset.mode===wantMode);
+if(wantBtn) wantBtn.click(); else recompute();
 </script>
 </body>
 </html>

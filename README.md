@@ -238,7 +238,8 @@ warm window light, soft café ambience with cups clinking" -d 5 -o clip.mp4
 # first frame → last frame
 ./bin/ltx25 flf2v -i start.jpg --last-frame end.jpg -p "Steady pan right; steam keeps rising" -d 4
 
-# make a face say a sentence in a chosen voice, all local (see "Speech in the video")
+# make a face say a sentence in a chosen voice, all local
+# (same thing in the browser: ./bin/ltx25 gui  ->  "Voice" tab)
 ./bin/ltx25 voices
 ./bin/ltx25 a2v --say "Hello. This voice was synthesised on my own machine." \\
     --voice Gianna.wav -i portrait.jpg -p "portrait speaking to camera" -o speak.mp4
@@ -306,7 +307,7 @@ camera, natural lip movement, subtle nodding, soft key light" -o speak.mp4
 | flag | meaning |
 |---|---|
 | `-a`, `--audio-file` | wav/mp3/ogg driving the video (exclusive with `--say`) |
-| `--say "text"` | synthesize the speech first via the local TTS server |
+| `--say "text"` | synthesize the speech first via the local TTS server (also the **Voice** tab in the browser app) |
 | `--voice FILE` | reference-audio filename to clone (see `ltx25 voices`) |
 | `--language de` | passed to the TTS server |
 | `--tts-url` | TTS address (default `http://127.0.0.1:8000`, env `LTX25_TTS_URL`) |
@@ -457,8 +458,13 @@ ltx25 <command> [options]        (or ./bin/ltx25, or `pip install -e .` → ltx2
 
 `./bin/ltx25 gui` — a single page, no build step, no CDN, nothing leaves the machine:
 
-* **mode tabs** Text→Video / Photo→Video / First+Last, with drag-and-drop image
-  upload and a preview of what was accepted
+* **mode tabs** Text / Photo / First+Last / **Voice** (`/?mode=a2v` deep-links),
+  with drag-and-drop upload and a preview of what was accepted
+* **Voice tab** speaks a sentence for you: type the words and pick a clone voice
+  (list loaded from the TTS server, with a *start it* link when it is down), or
+  drop your own recording with skip/use fields — the duration slider greyes out
+  because **the audio sets the clip length**, and the optional start frame is the
+  face that speaks
 * **prompt**, duration slider (1–20 s), preset, aspect, fps, seed (+ dice),
   a live *quality check* showing exactly what will be rendered
   (`1280×704 · 121f · 5.00s · stage1 640×352`)
@@ -470,7 +476,10 @@ ltx25 <command> [options]        (or ./bin/ltx25, or `pip install -e .` → ltx2
 * **player + gallery** of recent clips with their contact sheets and settings
 
 The front end proxies every engine call, so the browser never talks to ComfyUI
-directly and no CORS/token setup is involved.
+directly and no CORS/token setup is involved. Its own JSON API — `GET /api/status`,
+`/api/jobs[/<id>?full=1]`, `/api/gallery`, `/api/voices`, `/api/tts`, `/media?path=`
+and `POST /api/render|/api/upload|/api/cancel|/api/engine|/api/tts` — is what
+`tests/test_webapi.py` drives against a live server on an ephemeral port.
 
 ---
 
@@ -716,7 +725,7 @@ engine's own validation message verbatim.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests        # 81 tests, no third-party deps
+python3 -m unittest discover -s tests        # 104 tests, no third-party deps
 ./bin/ltx25 preview -p "…" --dry-run         # graph digest + JSON to stdout
 pip install -e .                             # optional: `ltx25` on PATH (verified)
 ```
@@ -753,8 +762,7 @@ setting that caused them.
   commercial work, and note it differs from an Apache-style grant.
 * `flf2v` is the weakest path in practice (see the troubleshooting row);
   `t2v`/`i2v` two-stage is the recommended route.
-* `a2v` (audio-driven) and `voices` are CLI-only for now — the browser app still
-  exposes only text / photo / first+last modes.
+
 * The `ltx-pipelines` and Diffusers paths in the model card are not used here
   and do not work on this GPU stack; only the ComfyUI-native route is supported.
 * The browser front end and the engine have **no authentication** — local

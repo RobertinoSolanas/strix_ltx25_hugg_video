@@ -390,8 +390,8 @@ def default_output_path(spec: specs.RenderSpec, stem: str | None = None) -> Path
 
 
 def apply_image_sizing(spec: specs.RenderSpec) -> specs.RenderSpec:
-    """For i2v/flf2v with no explicit --size: match the photo's aspect ratio."""
-    if spec.mode in ("i2v", "flf2v") and spec.image and not spec.extra.get("size_explicit"):
+    """For image-conditioned modes with no explicit --size: match the photo's aspect."""
+    if spec.mode in ("i2v", "flf2v", "a2v") and spec.image and not spec.extra.get("size_explicit"):
         try:
             w, h = size_for_image(Path(spec.image), spec.megapixels(),
                                   two_stage=spec.refine and spec.mode != "flf2v")

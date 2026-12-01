@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -28,7 +30,8 @@ from urllib import parse
 
 from . import config, engine as eng, modelzoo, specs
 from .comfy import Comfy, ComfyError
-from .render import RenderError, apply_image_sizing, render
+from .render import (RenderError, adopt_audio_length as apply_audio_length,
+                     apply_image_sizing, render)
 
 STATIC = Path(__file__).resolve().parent / "static"
 
@@ -51,6 +54,9 @@ class Job:
     finished: float = 0.0
     error: str = ""
     meta: dict = field(default_factory=dict)
+    # speech not yet synthesised: {"text":…, "voice":…, "language":…}. The job does
+    # it on its own thread so the browser gets an answer and live progress.
+    pending_say: dict | None = None
 
     def public(self) -> dict:
         return {
@@ -64,6 +70,8 @@ class Job:
             "seconds_clip": round(self.spec.real_seconds, 2), "seed": self.spec.seed,
             "audio": self.spec.audio, "preset": self.spec.preset,
             "refine": self.spec.refine and self.spec.mode != "flf2v",
+            "audio_source": self.spec.audio_source or "",
+            "audio_seconds": self.spec.audio_length or 0,
             "meta": self.meta,
         }
 
@@ -74,8 +82,8 @@ class Jobs:
         self.lock = threading.Lock()
 
     def submit(self, spec: specs.RenderSpec, host: str, label: str,
-               strip: bool = True) -> Job:
-        job = Job(id=uuid.uuid4().hex[:8], spec=spec, label=label)
+               strip: bool = True, pending_say: dict | None = None) -> Job:
+        job = Job(id=uuid.uuid4().hex[:8], spec=spec, label=label, pending_say=pending_say)
         with self.lock:
             self.items[job.id] = job
         t = threading.Thread(target=self._run, args=(job, host, strip), daemon=True)
@@ -102,6 +110,17 @@ class Jobs:
             del job.log[:-400]
 
         try:
+            if job.pending_say:
+                from . import tts
+                text = job.pending_say.get("text") or ""
+                say(f"synthesising speech ({job.pending_say.get('voice') or 'default voice'})…")
+                wav = tts.synthesize(text, tts.tmp_dir_path(),
+                                     voice=job.pending_say.get("voice"),
+                                     language=job.pending_say.get("language"),
+                                     on_status=say)
+                job.spec.audio_source = str(wav)
+                job.log.append(f"voice audio -> {wav} ({tts.duration(wav):.2f}s)")
+                apply_audio_length(job.spec)
             # keep a floor: a render started onto a starved machine wedges this GPU,
             # and the browser gives no clue what else is running
             res = render(job.spec, host=host, auto_start=True, progress=say,
@@ -148,6 +167,72 @@ def _safe_file(rel: str, roots: list[Path]) -> Path | None:
         if p.is_file():
             return p
     return None
+
+
+def spec_from_payload(b: dict) -> tuple[specs.RenderSpec, dict | None]:
+    """Turn a browser request into a RenderSpec (+ pending speech), or ValueError.
+
+    Kept separate from the HTTP handler so the rules are testable.
+    """
+    mode = b.get("mode") or "t2v"
+    if mode not in ("t2v", "i2v", "flf2v", "a2v"):
+        raise ValueError(f"unknown mode {mode!r}")
+
+    over = {}
+    if b.get("size"):
+        w, h = specs.parse_size(str(b["size"]))
+        over.update(width=w, height=h)
+    if b.get("megapixels"):
+        over["megapixels"] = float(b["megapixels"])
+    if b.get("fps"):
+        over["fps"] = int(b["fps"])
+    if b.get("refine_steps"):
+        over["refine_steps"] = int(b["refine_steps"])
+
+    s = specs.build(b.get("preset") or "standard", **over)
+    s.mode = mode
+    s.prompt = (b.get("prompt") or "").strip()
+    s.negative = b.get("negative") or specs.NEGATIVE_DEFAULT
+    s.specified_seconds = bool(b.get("seconds"))
+    s.seconds = float(b.get("seconds") or 5)
+    s.seed = int(b.get("seed") if b.get("seed") not in (None, "") else 42)
+    s.audio = bool(b.get("audio", True))
+    s.refine = bool(b.get("refine", True)) if mode != "flf2v" else False
+    if mode in ("i2v", "flf2v", "a2v"):
+        s.image = b.get("image_path")
+    if mode == "flf2v":
+        s.last_frame = b.get("last_frame_path")
+        if not s.last_frame:
+            raise ValueError("first+last mode needs a last frame too")
+    if mode in ("i2v", "flf2v") and not s.image:
+        raise ValueError("this mode needs a start image")
+
+    pending_say = None
+    if mode == "a2v":
+        text = (b.get("say") or "").strip()
+        audio_path = b.get("audio_path")
+        if text and audio_path:
+            raise ValueError("choose one: drop an audio file, or type text to speak")
+        if not text and not audio_path:
+            raise ValueError("audio mode needs an audio file or text to speak")
+        s.audio_start = float(b.get("audio_start") or 0)
+        if b.get("audio_duration"):
+            s.audio_duration = float(b["audio_duration"])
+        if audio_path:
+            s.audio_source = audio_path
+            if not Path(audio_path).is_file():
+                raise ValueError(f"audio file not found: {audio_path}")
+            apply_audio_length(s)
+        else:
+            # synthesised in the job thread; length is unknown until then
+            pending_say = {"text": text, "voice": b.get("voice") or None,
+                           "language": b.get("language") or None}
+            s.audio_source = None
+    if not b.get("size"):
+        apply_image_sizing(s)
+    if not s.prompt:
+        raise ValueError("the prompt is empty - describe the shot")
+    return s, pending_say
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -209,6 +294,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(d)
         if path == "/api/gallery":
             return self.json(self.gallery())
+        if path in ("/api/voices", "/api/tts"):
+            return self.json(tts_brief(self.tts_url()))
         if path == "/media":
             f = _safe_file(q.get("path", [""])[0], media_roots())
             if not f:
@@ -240,9 +327,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({"error": str(e)}, 500)
         if path == "/api/upload":
             return self.api_upload()
+        if path == "/api/tts":                       # POST {action:"start"}
+            return self.api_tts()
         return self.json({"error": "not found"}, 404)
 
     # ---------------------------------------------------------------- endpoints
+
+    def tts_url(self) -> str:
+        from . import tts
+        return os.environ.get("LTX25_TTS_URL", tts.DEFAULT_URL)
 
     def status(self) -> dict:
         hw = config.hardware()
@@ -262,6 +355,7 @@ class Handler(BaseHTTPRequestHandler):
                         for k, p in specs.PRESETS.items()},
             "output_dir": str(config.output_dir()),
             "ffmpeg": bool(shutil.which("ffmpeg")),
+            "tts": tts_brief(self.tts_url()),
         }
 
     def gallery(self) -> list[dict]:
@@ -291,38 +385,28 @@ class Handler(BaseHTTPRequestHandler):
     def api_render(self) -> None:
         b = self._body()
         try:
-            over = {}
-            if b.get("size"):
-                w, h = specs.parse_size(str(b["size"]))
-                over.update(width=w, height=h)
-            if b.get("megapixels"):
-                over["megapixels"] = float(b["megapixels"])
-            if b.get("fps"):
-                over["fps"] = int(b["fps"])
-            if b.get("refine_steps"):
-                over["refine_steps"] = int(b["refine_steps"])
-            s = specs.build(b.get("preset") or "standard", **over)
-            s.mode = b.get("mode") or "t2v"
-            s.prompt = (b.get("prompt") or "").strip()
-            s.negative = b.get("negative") or specs.NEGATIVE_DEFAULT
-            s.seconds = float(b.get("seconds") or 5)
-            s.seed = int(b.get("seed") if b.get("seed") not in (None, "") else 42)
-            s.audio = bool(b.get("audio", True))
-            s.refine = bool(b.get("refine", True)) if s.mode != "flf2v" else False
-            if s.mode == "i2v":
-                s.image = b.get("image_path")
-            if s.mode == "flf2v":
-                s.image, s.last_frame = b.get("image_path"), b.get("last_frame_path")
-            if not b.get("size"):
-                apply_image_sizing(s)
-            if s.mode != "t2v" and not s.image:
-                return self.json({"error": "this mode needs an image"}, 400)
-            if not s.prompt:
-                return self.json({"error": "prompt is empty"}, 400)
-            job = JOBS.submit(s, self.host, label=s.prompt[:60])
-            return self.json(job.public())
+            s, pending_say = spec_from_payload(b)
+        except ValueError as e:
+            return self.json({"error": str(e)}, 400)
         except Exception as e:
             return self.json({"error": f"{e.__class__.__name__}: {e}"}, 400)
+        label = s.prompt[:60] or (f"audio {Path(s.audio_source).name}" if s.audio_source else s.mode)
+        job = JOBS.submit(s, self.host, label=label, pending_say=pending_say)
+        return self.json(job.public())
+
+    def api_tts(self) -> None:
+        """Start the speech server on request, or report what a voice needs."""
+        from . import tts
+
+        body = self._body()
+        url = self.tts_url()
+        if body.get("action") == "start":
+            try:
+                tts.start(url, on_status=print)
+                return self.json(tts_brief(url))
+            except tts.TTSError as e:
+                return self.json({"error": str(e)}, 500)
+        return self.json(tts_brief(url))
 
     def api_cancel(self) -> None:
         try:
@@ -337,6 +421,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"error": str(e)}, 500)
 
     def api_upload(self) -> None:
+        """Accept a still (field 'image') or a voice track (field 'audio')."""
         ctype = self.headers.get("Content-Type", "")
         if "multipart/form-data" not in ctype:
             return self.json({"error": "expected multipart/form-data"}, 400)
@@ -344,24 +429,67 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n)
         parts = parse_multipart(raw, boundary)
-        got = parts.get("image")
+        got = parts.get("audio") or parts.get("image")
         if not got or not got[1]:
-            return self.json({"error": "no file part named 'image'"}, 400)
+            return self.json({"error": "no file part named 'image' or 'audio'"}, 400)
         filename, data = got[0], got[1]
-        suffix = Path(filename or "upload.png").suffix.lower() or ".png"
+        audio = "audio" in parts or Path(filename or "").suffix.lower() in AUDIO_EXTS
+        suffix = Path(filename or ("upload.wav" if audio else "upload.png")).suffix.lower() \
+            or (".wav" if audio else ".png")
+        if not audio and suffix not in IMAGE_EXTS:
+            return self.json({"error": f"unsupported file type {suffix} "
+                                       f"(images: {', '.join(sorted(IMAGE_EXTS))})"}, 400)
+        if audio and suffix not in AUDIO_EXTS:
+            return self.json({"error": f"unsupported audio type {suffix} "
+                                       f"(use {', '.join(sorted(AUDIO_EXTS))})"}, 400)
         up = config.tmp_dir() / "uploads"
         up.mkdir(parents=True, exist_ok=True)
         dest = up / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}{suffix}"
         dest.write_bytes(data)
-        try:
-            from .imageutil import read_image_size
+        out = {"path": str(dest), "name": dest.name, "kind": "audio" if audio else "image",
+               "mib": round(len(data) / 1048576, 2),
+               "url": "/media?path=" + parse.quote(str(dest))}
+        if audio:
+            secs = media_duration(dest)
+            if not secs:
+                dest.unlink(missing_ok=True)
+                return self.json({"error": "that audio file could not be read"}, 400)
+            out["duration"] = round(secs, 2)
+        else:
+            try:
+                from .imageutil import read_image_size
 
-            w, h = read_image_size(dest)
-        except Exception:
-            w = h = 0
-        return self.json({"path": str(dest), "name": dest.name, "width": w, "height": h,
-                          "mib": round(len(data) / 1048576, 2),
-                          "url": "/media?path=" + parse.quote(str(dest))})
+                out["width"], out["height"] = read_image_size(dest)
+            except Exception:
+                out["width"] = out["height"] = 0
+        return self.json(out)
+
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".opus"}
+
+
+def media_duration(path: Path) -> float:
+    """Seconds in an audio file (0 when it cannot be read)."""
+    exe = shutil.which("ffprobe")
+    if not exe:
+        return 0.0
+    try:
+        out = subprocess.run([exe, "-v", "error", "-show_entries", "format=duration",
+                              "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+                             capture_output=True, text=True, timeout=30)
+        return float(out.stdout.strip())
+    except Exception:
+        return 0.0
+
+
+def tts_brief(url: str) -> dict:
+    """What the browser needs to know about the speech server."""
+    from . import tts
+
+    up = tts.up(url)
+    return {"url": url, "up": up, "voices": tts.voices(url) if up else [],
+            "can_start": tts.START_SCRIPT.is_file()}
 
 
 def parse_multipart(raw: bytes, boundary: bytes) -> dict:
