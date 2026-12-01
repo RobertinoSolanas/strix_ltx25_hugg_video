@@ -54,7 +54,9 @@ class LiveFrontEnd(unittest.TestCase):
             with urllib.request.urlopen(self.base + path, timeout=30) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
-            return e.code, e.read()
+            body, code = e.read(), e.code
+            e.close()
+            return code, body
 
     def post(self, path, payload=None, raw=None, ctype="application/json"):
         data = raw if raw is not None else json.dumps(payload or {}).encode()
@@ -64,7 +66,9 @@ class LiveFrontEnd(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=60) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
-            return e.code, e.read()
+            body, code = e.read(), e.code
+            e.close()
+            return code, body
 
     # --------------------------------------------------------------- checks
     def test_index_is_served(self):

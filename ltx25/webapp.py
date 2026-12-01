@@ -507,7 +507,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
-AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".opus"}
+# .webm is what the browser's microphone produces (MediaRecorder/opus); ComfyUI's
+# LoadAudio decodes it, so the bytes are stored and muxed exactly as uploaded.
+AUDIO_EXTS = {".wav", ".mp3", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".webm"}
 
 
 def media_duration(path: Path) -> float:
@@ -588,6 +590,12 @@ def serve(host: str = config.DEFAULT_HOST, port: int | None = None,
           + ("" if Comfy(host).alive(3) else "   (start it: ltx25 serve)"), flush=True)
     print(f"  clips dir : {config.output_dir()}", flush=True)
     print("  Ctrl-C stops the front end; it never stops the engine.", flush=True)
+    # housekeeping: dropped files and voice previews otherwise accumulate forever
+    from .cleanup import auto_prune
+    pl = auto_prune()
+    if pl.remove:
+        print(f"  cleaned   : removed {len(pl.remove)} old upload/preview file(s), "
+              f"{pl.mib:.1f} MiB (see: ltx25 clean)", flush=True)
     if open_browser:
         threading.Timer(0.7, lambda: _open(url)).start()
     try:

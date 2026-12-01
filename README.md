@@ -410,6 +410,7 @@ ltx25 <command> [options]        (or ./bin/ltx25, or `pip install -e .` → ltx2
 | `serve` | engine lifecycle: default start, `--stop`, `--status`, `--foreground`, `--log`, `--comfy-arg=FLAG`, `serve -- <flags>`, `--wait` |
 | `gui` | browser front end; `--port`, `--no-open` |
 | `gallery` | recent clips with resolution, seed, GPU seconds; `--dir`, `--limit` |
+| `clean` | remove old uploads/voice previews the app left behind; `--keep`, `--older-days`, `--dry-run`, `--no-logs` |
 | `log` | tail the engine log; `-n/--lines`, `--file` |
 | `cancel` | interrupt the running job; `--clear-pending` drops queued ones |
 | `version` | version and resolved paths |
@@ -474,6 +475,11 @@ ltx25 <command> [options]        (or ./bin/ltx25, or `pip install -e .` → ltx2
   frame and last frame as thumbnails and the voice as a **playable audio player**
   labelled `9.73 s · your file` or `4.48 s · synthesised`, each removable with ✕
   (clearing the picture also resets the aspect used for sizing)
+* **● Record from mic** captures your voice right in the browser (MediaRecorder →
+  webm/opus, live timer, auto-stop at 20 s) and it lands in the same strip as a
+  `mic take` — no transcoding anywhere, ComfyUI reads the uploaded bytes as they
+  are. Browsers only expose the mic on `localhost`/`https`, so reach the app
+  through an ssh tunnel rather than a LAN address
 * **▶ Hear this voice** synthesises the typed sentence and puts it in that strip,
   so you can listen before any GPU time is spent — and Render then **reuses that
   exact audio** instead of synthesising again (editing the text, voice or language
@@ -698,9 +704,29 @@ Hugging Face hub cache.
 | `LTX25_TTS_START` | script used to start that server (default `~/.hermes/scripts/start_chatterbox.sh`) |
 | `HSA_ENABLE_SDMA`, `HSA_XNACK` | set by the app for the engine; see [servers](#1-start-the-gpu-engine) |
 
-State that the app writes: `renders/` (clips + sidecars), `.ltx25/logs/`
-(engine logs when started by `serve`), `.ltx25/uploads/` (images dropped in the
-browser). All git-ignored.
+## Scratch space and cleanup
+
+Dropped photos, mic takes and voice previews accumulate under `.ltx25/`:
+
+| folder | holds |
+|---|---|
+| `.ltx25/uploads/` | images, audio files and mic recordings the browser sent |
+| `.ltx25/tts/` | synthesised previews from **Hear this voice** / `--say` |
+| `.ltx25/logs/` | engine logs written by `ltx25 serve` |
+
+`ltx25 clean` prunes them: the newest **24** files per folder are always kept,
+older ones go, engine logs are trimmed to the newest 10, and **anything a
+finished render still points at is never deleted** (the gallery keeps showing its
+thumbnails and players). The front end runs a quiet pass on startup; check first
+with `ltx25 clean --dry-run`, tune with `--keep` / `--older-days`.
+
+Verified on real data: an aggressive `--keep 2 --older-days 0` planned 7 removals
+while explicitly sparing 9 files referenced by renders. Nothing outside those
+roots is ever touched, symlinks are skipped, and a corrupt sidecar cannot make it
+over-delete.
+
+State that the app writes: `renders/` (clips + sidecars) and the `.ltx25/` scratch
+tree above. All git-ignored.
 
 ---
 
@@ -726,6 +752,7 @@ browser). All git-ignored.
 | face/detail soft in `draft` | expected: draft is 0.3 MP with one refine step. Re-render `--preset standard` with the same seed |
 | render hangs with **no** `step x/y` lines, GPU at 0 % | memory starvation: the loader is thrashing swap. `free -g`, close other GPU users, `./bin/ltx25 serve --stop && ./bin/ltx25 serve`; the `--min-free-gib` guard is meant to refuse before this (see [Memory](#memory-and-why-renders-stall)) |
 | engine died mid-render | `./bin/ltx25 doctor --engine-log` or `./bin/ltx25 log -n 100`, then `./bin/ltx25 serve` |
+| mic button does nothing / says unavailable | browsers block `getUserMedia` off `localhost`/`https` — open `http://localhost:8899` through `ssh -L 8899:127.0.0.1:8899 <this-box>`, and check the OS microphone permission for the browser |
 | `--say` produced almost nothing | the TTS model lost RAM to a warm ComfyUI: `curl -X POST http://127.0.0.1:8000/restart_server`, free RAM, retry (the app already retries once) |
 | `a2v` clip is 1 frame shorter than the audio | intentional: length rounds to `8n+1` frames, and the tail of the waveform is cut, not the head — trim with `--audio-start` if the first syllable matters |
 | want to stop the current job | `./bin/ltx25 cancel` (or the button in the app); `--clear-pending` for the queue |
@@ -740,7 +767,7 @@ engine's own validation message verbatim.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests        # 108 tests, no third-party deps
+python3 -m unittest discover -s tests        # 120 tests, no third-party deps
 ./bin/ltx25 preview -p "…" --dry-run         # graph digest + JSON to stdout
 pip install -e .                             # optional: `ltx25` on PATH (verified)
 ```
@@ -756,6 +783,7 @@ ltx25/engine.py          engine lifecycle (start/stop/status), ROCm env, listene
 ltx25/render.py          orchestration: preflight → upload → submit → wait → fetch → gate
 ltx25/verify.py          ffprobe gate + contact sheet
 ltx25/tts.py             text -> speech on the local Chatterbox server (--say)
+ltx25/cleanup.py         safe pruning of .ltx25 scratch files (keeps referenced ones)
 ltx25/modelzoo.py        HF manifest, local inventory, download command
 ltx25/imageutil.py       PNG/JPEG/WebP/BMP size probing without Pillow
 ltx25/webapp.py          browser front end (stdlib http.server, job threads)

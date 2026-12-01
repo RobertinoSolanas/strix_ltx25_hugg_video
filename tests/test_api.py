@@ -39,6 +39,7 @@ class PublicNamespace(unittest.TestCase):
             ltx25.imageutil: ["read_image_size", "aspect_string"],
             ltx25.comfy: ["Comfy", "ComfyError", "MiniWS", "Multipart"],
             ltx25.config: ["hardware", "comfy_dir", "output_dir", "free_ram_gib", "ROCM_ENV"],
+            ltx25.cleanup: ["roots", "referenced", "plan", "prune", "auto_prune", "Plan"],
             ltx25.render: ["render", "RenderError", "Result", "preflight", "snap_to_grid",
                            "upload_inputs", "size_for_image"],
         }

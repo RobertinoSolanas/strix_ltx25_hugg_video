@@ -72,6 +72,8 @@
     cursor:pointer;transition:.15s;font-size:13px
   }
   .drop:hover,.drop.hot{border-color:var(--accent);color:var(--ink);background:#171c25}
+  button.live{color:#fff;border-color:var(--err);background:var(--err);animation:pulse 1.2s infinite}
+  @keyframes pulse{50%{opacity:.55}}
   /* selected inputs */
   .ins{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
   .ins:empty{display:none}
@@ -170,6 +172,11 @@
         </div>
 
         <div id="filePane" style="display:none">
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+            <button class="ghost" id="rec" style="flex:none">● Record from mic</button>
+            <span class="val" id="recT" style="display:none;color:var(--err)">0:00</span>
+            <span class="hint" style="margin:0">stops at 20 s · stays on this machine</span>
+          </div>
           <div class="drop" id="dropA">drop a voice file (wav · mp3 · ogg) or click to choose</div>
           <input type="file" id="fileA" accept="audio/*" style="display:none">
           <div class="grid2">
@@ -383,11 +390,12 @@ $('#dropA').ondrop=e=>{e.preventDefault();$('#dropA').classList.remove('hot');
 $('#fileA').onchange=e=>{ if(e.target.files[0]) uploadAudio(e.target.files[0]); e.target.value=''; };
 async function uploadAudio(file){
   const fd=new FormData(); fd.append('audio',file);
+  const fromMic=/^mic[-_]/i.test(file.name||'');
   $('#dropA').innerHTML='<span class="spin"></span> reading audio…';
   try{
     const r=await (await fetch('/api/upload',{method:'POST',body:fd})).json();
     if(r.error) throw new Error(r.error);
-    audioPath=r.path; audioDur=r.duration||0; audioOrigin='file'; preview=null;
+    audioPath=r.path; audioDur=r.duration||0; audioOrigin=fromMic?'mic':'file'; preview=null;
     $('#dropA').innerHTML=`♪ ${esc(r.name)} · <b style="color:var(--ink)">${r.duration}s</b>`;
     if(srcKind!=='file'){ $$('#srcTabs button').forEach(o=>o.classList.toggle('on',o.dataset.src==='file'));
       srcKind='file'; $('#sayPane').style.display='none'; $('#filePane').style.display='block'; }
@@ -450,7 +458,7 @@ function renderInputs(){
       <button class="x" title="remove ${label}" onclick="clearInput('${id}')">✕</button></div>`:'';
   const voice = audioPath ? `
     <div class="in"><div class="t"><b>Voice</b>${audioDur?audioDur+' s · ':''}${
-      audioOrigin==='preview'?'synthesised':'your file'}</div>
+      {preview:'synthesised', mic:'mic take'}[audioOrigin]||'your file'}</div>
       <audio controls preload="metadata" src="/media?path=${encodeURIComponent(audioPath)}"></audio>
       <button class="x" title="remove voice" onclick="clearInput('audio')">✕</button></div>` : '';
   box.innerHTML = thumb('image','Start frame', mode==='t2v'?'':imgPath)
@@ -498,6 +506,44 @@ $('#preset').onchange=()=>{ const p=presetDefaults(); $('#refine_steps').value=p
   renderInputs(); recompute();
 }));
 $('#tryVoice').onclick=previewVoice;
+
+// ------------------------------------------------------------------ mic capture
+let mstream=null, mrec=null, recTick=null, recT0=0;
+const REC_MAX=20;                        // clips are capped at 20 s anyway
+const fmtT=s=>`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
+function stopRec(){ if(mrec && mrec.state==='recording') mrec.stop(); }
+async function toggleRec(){
+  if(mrec && mrec.state==='recording') return stopRec();
+  if(!navigator.mediaDevices || !window.MediaRecorder)
+    return fail('This browser cannot record audio (no MediaRecorder).');
+  const insecure = !['localhost','127.0.0.1'].includes(location.hostname) && location.protocol!=='https:';
+  if(insecure) return fail('Browsers only allow the mic on localhost or https — reach this app through an ssh -L tunnel and open http://localhost.');
+  fail('');
+  try{ mstream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}}); }
+  catch(e){ return fail('Microphone unavailable: '+(e.message||e.name)); }
+  const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : '';
+  const chunks=[];
+  mrec=new MediaRecorder(mstream, mime?{mimeType:mime}:{});
+  mrec.ondataavailable=e=>{ if(e.data && e.data.size) chunks.push(e.data); };
+  mrec.onstop=()=>{
+    clearInterval(recTick); mstream.getTracks().forEach(t=>t.stop());
+    const type=mrec.mimeType||'audio/webm';
+    const ext = type.includes('ogg')?'.ogg' : type.includes('mp4')?'.m4a' : '.webm';
+    const blob=new Blob(chunks,{type});
+    $('#rec').textContent='● Record from mic'; $('#rec').classList.remove('live');
+    $('#recT').style.display='none';
+    if(!blob.size) return fail('Recording came out empty — check the mic input device.');
+    uploadAudio(new File([blob], `mic-${Date.now()}${ext}`, {type}));
+  };
+  mrec.start(); recT0=Date.now();
+  $('#rec').textContent='■ Stop'; $('#rec').classList.add('live');
+  $('#recT').style.display='inline'; $('#recT').textContent='0:00';
+  recTick=setInterval(()=>{
+    const s=(Date.now()-recT0)/1000; $('#recT').textContent=fmtT(s);
+    if(s>=REC_MAX) stopRec();
+  },200);
+}
+$('#rec').onclick=toggleRec;
 
 $('#go').onclick=async()=>{
   $('#err').textContent='';

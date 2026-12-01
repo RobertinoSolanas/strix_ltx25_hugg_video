@@ -365,6 +365,26 @@ def cmd_serve(a: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_clean(a: argparse.Namespace) -> int:
+    from . import cleanup
+
+    if a.dry_run:
+        pl = cleanup.plan(keep=a.keep, older_days=a.older_days,
+                          include_logs=not a.no_logs)
+    else:
+        pl = cleanup.prune(keep=a.keep, older_days=a.older_days,
+                           include_logs=not a.no_logs)
+    print(("dry run - " if a.dry_run else "") + pl.describe())
+    for p in pl.remove:
+        print(f"   remove {p.relative_to(config.tmp_dir())}")
+    for p in pl.kept_referenced:
+        print(f"   keep   {p.relative_to(config.tmp_dir())}  (a render points at it)")
+    for root in cleanup.roots():
+        left = len([p for p in root.iterdir() if p.is_file()]) if root.is_dir() else 0
+        print(f"   {root}  -> {left} file(s) left")
+    return 0
+
+
 def cmd_gallery(a: argparse.Namespace) -> int:
     d = Path(a.dir).expanduser() if a.dir else config.output_dir()
     vids = sorted(list(d.glob("*.mp4")) + list(d.glob("**/*.mp4")), key=lambda p: p.stat().st_mtime)
@@ -493,6 +513,15 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("comfy_extra", nargs="*",
                    help=argparse.SUPPRESS)   # `serve -- --highvram` passthrough
     s.set_defaults(func=cmd_serve, stop=False, status=False, foreground=False, log=None)
+
+    cl = sub.add_parser("clean", help="remove old uploads/voice previews the app left behind")
+    cl.add_argument("--keep", type=int, default=24,
+                    help="newest files per folder that are always kept (default 24)")
+    cl.add_argument("--older-days", type=float, default=7.0,
+                    help="remove files older than this beyond --keep (default 7)")
+    cl.add_argument("--dry-run", action="store_true", help="show what would go, delete nothing")
+    cl.add_argument("--no-logs", action="store_true", help="leave engine logs alone")
+    cl.set_defaults(func=cmd_clean)
 
     g = sub.add_parser("gallery", help="list finished clips and their settings")
     g.add_argument("--dir", help="folder to scan (default the app output dir)")
