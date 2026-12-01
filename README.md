@@ -304,6 +304,11 @@ camera, natural lip movement, subtle nodding, soft key light" -o speak.mp4
 ./bin/ltx25 a2v -a song.mp3 -p "rain on a neon street, reflections ripple, slow push-in"
 ```
 
+In the browser this is the **Voice** tab: type the sentence (or drop a file), pick
+the voice, press **▶ Hear this voice** to listen before spending GPU time, and the
+chosen picture and audio stay visible at the top of the panel — the voice as a
+playable player — until you remove them. Render then reuses the take you heard.
+
 | flag | meaning |
 |---|---|
 | `-a`, `--audio-file` | wav/mp3/ogg driving the video (exclusive with `--say`) |
@@ -465,6 +470,16 @@ ltx25 <command> [options]        (or ./bin/ltx25, or `pip install -e .` → ltx2
   drop your own recording with skip/use fields — the duration slider greyes out
   because **the audio sets the clip length**, and the optional start frame is the
   face that speaks
+* **Selected inputs are always visible**: a strip under the tabs shows the start
+  frame and last frame as thumbnails and the voice as a **playable audio player**
+  labelled `9.73 s · your file` or `4.48 s · synthesised`, each removable with ✕
+  (clearing the picture also resets the aspect used for sizing)
+* **▶ Hear this voice** synthesises the typed sentence and puts it in that strip,
+  so you can listen before any GPU time is spent — and Render then **reuses that
+  exact audio** instead of synthesising again (editing the text, voice or language
+  drops the preview, so a stale take can never be rendered)
+* the **gallery** shows, for every past clip that still has its sources on disk,
+  the start-frame thumbnail and a player for its voice track
 * **prompt**, duration slider (1–20 s), preset, aspect, fps, seed (+ dice),
   a live *quality check* showing exactly what will be rendered
   (`1280×704 · 121f · 5.00s · stage1 640×352`)
@@ -478,7 +493,7 @@ ltx25 <command> [options]        (or ./bin/ltx25, or `pip install -e .` → ltx2
 The front end proxies every engine call, so the browser never talks to ComfyUI
 directly and no CORS/token setup is involved. Its own JSON API — `GET /api/status`,
 `/api/jobs[/<id>?full=1]`, `/api/gallery`, `/api/voices`, `/api/tts`, `/media?path=`
-and `POST /api/render|/api/upload|/api/cancel|/api/engine|/api/tts` — is what
+and `POST /api/render|/api/upload|/api/say|/api/cancel|/api/engine|/api/tts` — is what
 `tests/test_webapi.py` drives against a live server on an ephemeral port.
 
 ---
@@ -725,7 +740,7 @@ engine's own validation message verbatim.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests        # 104 tests, no third-party deps
+python3 -m unittest discover -s tests        # 108 tests, no third-party deps
 ./bin/ltx25 preview -p "…" --dry-run         # graph digest + JSON to stdout
 pip install -e .                             # optional: `ltx25` on PATH (verified)
 ```

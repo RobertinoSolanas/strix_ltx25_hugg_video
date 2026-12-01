@@ -134,6 +134,11 @@ class LiveFrontEnd(unittest.TestCase):
         finally:
             tmp.unlink(missing_ok=True)
 
+    def test_say_endpoint_refuses_empty_text(self):
+        status, body = self.post("/api/say", {"text": "   "})
+        self.assertEqual(status, 400)
+        self.assertIn("nothing to say", json.loads(body)["error"])
+
     def test_upload_rejects_a_non_media_file(self):
         raw, boundary = multipart({}, {"image": ("evil.exe", b"MZ\x00\x01")})
         status, body = self.post("/api/upload", raw=raw,

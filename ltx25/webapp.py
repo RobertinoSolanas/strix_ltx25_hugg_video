@@ -334,6 +334,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json({"error": str(e)}, 500)
         if path == "/api/upload":
             return self.api_upload()
+        if path == "/api/say":
+            return self.api_say()
         if path == "/api/tts":                       # POST {action:"start"}
             return self.api_tts()
         return self.json({"error": "not found"}, 404)
@@ -372,18 +374,24 @@ class Handler(BaseHTTPRequestHandler):
         for v in vids:
             item = {"name": v.name, "path": str(v), "mib": round(v.stat().st_size / 1048576, 1),
                     "when": time.strftime("%Y-%m-%d %H:%M", time.localtime(v.stat().st_mtime))}
+            # what went in, shown whenever the source files still exist
+            spec: dict = {}
             side = v.with_suffix(".json")
             if side.exists():
                 try:
                     m = json.loads(side.read_text())
-                    s = m.get("spec", {})
-                    item.update(prompt=s.get("prompt", ""), seed=s.get("seed"),
+                    spec = m.get("spec", {}) or {}
+                    item.update(prompt=spec.get("prompt", ""), seed=spec.get("seed"),
                                 seconds=m.get("gpu_seconds"),
                                 w=m.get("probe", {}).get("width"),
                                 h=m.get("probe", {}).get("height"),
-                                audio=s.get("audio"), mode=s.get("mode"))
+                                audio=spec.get("audio"), mode=spec.get("mode"))
                 except Exception:
-                    pass
+                    spec = {}
+            for key, src in (("image", spec.get("image")),
+                             ("voice", spec.get("audio_source"))):
+                if src and Path(str(src)).is_file():
+                    item[key] = str(src)
             strip = v.with_suffix(".strip.jpg")
             item["strip"] = str(strip) if strip.exists() else ""
             out.append(item)
@@ -400,6 +408,32 @@ class Handler(BaseHTTPRequestHandler):
         label = s.prompt[:60] or (f"audio {Path(s.audio_source).name}" if s.audio_source else s.mode)
         job = JOBS.submit(s, self.host, label=label, pending_say=pending_say)
         return self.json(job.public())
+
+    def api_say(self) -> None:
+        """Synthesize speech so the browser can hear it before any GPU time is spent.
+
+        The returned file is what a following render reuses as its audio track, so a
+        preview is never wasted.
+        """
+        from . import tts
+
+        b = self._body()
+        text = (b.get("text") or "").strip()
+        if not text:
+            return self.json({"error": "nothing to say"}, 400)
+        url = self.tts_url()
+        try:
+            wav = tts.synthesize(text, tts.tmp_dir_path(), voice=b.get("voice") or None,
+                                 language=b.get("language") or None, url=url,
+                                 on_status=print)
+        except tts.TTSError as e:
+            return self.json({"error": str(e)}, 502)
+        except Exception as e:
+            return self.json({"error": f"{e.__class__.__name__}: {e}"}, 502)
+        return self.json({"path": str(wav), "name": wav.name, "kind": "audio",
+                          "duration": round(media_duration(wav), 2),
+                          "mib": round(wav.stat().st_size / 1048576, 2),
+                          "url": "/media?path=" + parse.quote(str(wav))})
 
     def api_tts(self) -> None:
         """Start the speech server on request, or report what a voice needs."""

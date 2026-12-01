@@ -72,6 +72,22 @@
     cursor:pointer;transition:.15s;font-size:13px
   }
   .drop:hover,.drop.hot{border-color:var(--accent);color:var(--ink);background:#171c25}
+  /* selected inputs */
+  .ins{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+  .ins:empty{display:none}
+  .in{
+    display:flex;align-items:center;gap:8px;background:var(--panel2);border:1px solid var(--line);
+    border-radius:9px;padding:6px 8px;min-width:0;max-width:100%
+  }
+  .in img{width:52px;height:52px;object-fit:cover;border-radius:6px;display:block;background:#0b0e13}
+  .in .t{font:11px/1.35 var(--mono);color:var(--ink2);min-width:0}
+  .in .t b{display:block;color:var(--ink);font-weight:600;font-size:11.5px}
+  .in audio{height:30px;width:190px;max-width:46vw;display:block}
+  .in .x{
+    flex:none;background:#0f131a;border:1px solid var(--line);color:var(--ink3);width:20px;height:20px;
+    border-radius:5px;cursor:pointer;font:12px/1 system-ui;padding:0
+  }
+  .in .x:hover{color:var(--err);border-color:var(--err)}
   .drop img{max-width:100%;max-height:190px;border-radius:8px;display:block;margin:0 auto 8px}
   button.act{
     width:100%;margin-top:16px;background:linear-gradient(180deg,var(--accent),#ec6330);border:0;
@@ -131,6 +147,8 @@
         <button data-mode="a2v">Voice</button>
       </div>
 
+      <div class="ins" id="inputs"></div>
+
       <div id="audioBox" style="display:none">
         <label>Spoken audio</label>
         <div class="tabs small" id="srcTabs">
@@ -143,6 +161,10 @@
           <div class="grid2">
             <div><label>Voice</label><select id="voiceSel"></select></div>
             <div><label>Language</label><input type="text" id="lang" placeholder="auto, e.g. de"></div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;margin-top:8px">
+            <button class="ghost" id="tryVoice" style="flex:none">▶ Hear this voice</button>
+            <span class="hint" style="margin:0">synthesises only — no video, no GPU wait</span>
           </div>
           <div class="hint" id="ttsNote">checking the speech server…</div>
         </div>
@@ -250,6 +272,7 @@
       <p class="sec">Output</p>
       <div id="player"><div class="drop" style="border-style:solid;color:var(--ink3)">
         Render a clip and it plays here.</div></div>
+      <div class="ins" id="usedInputs" style="display:none"></div>
       <div class="meta" id="playerMeta"></div>
     </div>
     <div class="card">
@@ -266,6 +289,9 @@
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 let mode='t2v', imgPath=null, lastPath=null, activeJob=null, poll=null, gallery=[];
 let audioPath=null, audioDur=0, srcKind='say', ttsInfo={up:false,voices:[]};
+let preview=null;                 // {path,url,duration,sig} from "Hear this voice"
+let audioOrigin=null;             // 'file' (dropped) | 'preview' (synthesised)
+const saySig=()=>[$('#say').value.trim(),$('#voiceSel').value,$('#lang').value.trim()].join('||');
 const ASPECTS=['16:9','9:16','1:1','4:3','3:4','2.39:1'];
 $('#aspect').innerHTML=ASPECTS.map(a=>`<option${a==='16:9'?' selected':''}>${a}</option>`).join('');
 
@@ -337,7 +363,7 @@ $$('#tabs button').forEach(b=>b.onclick=()=>{
   // length is decided by the audio in Voice mode
   $('#dur').disabled = (mode==='a2v');
   $('#durLabel').style.opacity = (mode==='a2v')?.45:1;
-  recompute();
+  renderInputs(); recompute();
 });
 
 // --------------------------------------------------------- audio source switch
@@ -361,12 +387,12 @@ async function uploadAudio(file){
   try{
     const r=await (await fetch('/api/upload',{method:'POST',body:fd})).json();
     if(r.error) throw new Error(r.error);
-    audioPath=r.path; audioDur=r.duration||0;
+    audioPath=r.path; audioDur=r.duration||0; audioOrigin='file'; preview=null;
     $('#dropA').innerHTML=`♪ ${esc(r.name)} · <b style="color:var(--ink)">${r.duration}s</b>`;
     if(srcKind!=='file'){ $$('#srcTabs button').forEach(o=>o.classList.toggle('on',o.dataset.src==='file'));
       srcKind='file'; $('#sayPane').style.display='none'; $('#filePane').style.display='block'; }
-  }catch(e){ audioPath=null; audioDur=0; $('#dropA').innerHTML='⚠ '+e.message; }
-  recompute();
+  }catch(e){ audioPath=null; audioDur=0; audioOrigin=null; $('#dropA').innerHTML='⚠ '+e.message; }
+  renderInputs(); recompute();
 }
 
 async function loadVoices(){
@@ -409,15 +435,69 @@ async function upload(file,el,pick,target){
     if(r.error) throw new Error(r.error);
     el.innerHTML=`<img src="${r.url}"><span style="font:11px var(--mono);color:var(--ink3)">${r.name} · ${r.width}×${r.height}</span>`;
     if(target==='last'){ lastPath=r.path; } else { imgPath=r.path; firstLoaded=true; imgAspect=r.width/r.height; }
-    recompute();
+    renderInputs(); recompute();
   }catch(e){ el.innerHTML='⚠ '+e.message; }
+}
+
+// ------------------------------------------------- selected-inputs strip (media)
+const PLACEHOLDER={drop1:'drop an image or click to choose',drop2:'drop an image or click to choose',
+                   dropA:'drop a voice file (wav · mp3 · ogg) or click to choose'};
+function renderInputs(){
+  const box=$('#inputs'); if(!box) return;
+  const thumb=(id,label,path)=>path?`
+    <div class="in"><img src="/media?path=${encodeURIComponent(path)}" alt="${label}">
+      <div class="t"><b>${label}</b><span id="nm-${id}">selected</span></div>
+      <button class="x" title="remove ${label}" onclick="clearInput('${id}')">✕</button></div>`:'';
+  const voice = audioPath ? `
+    <div class="in"><div class="t"><b>Voice</b>${audioDur?audioDur+' s · ':''}${
+      audioOrigin==='preview'?'synthesised':'your file'}</div>
+      <audio controls preload="metadata" src="/media?path=${encodeURIComponent(audioPath)}"></audio>
+      <button class="x" title="remove voice" onclick="clearInput('audio')">✕</button></div>` : '';
+  box.innerHTML = thumb('image','Start frame', mode==='t2v'?'':imgPath)
+                + thumb('last','Last frame', mode==='flf2v'?lastPath:'')
+                + (mode==='a2v' ? voice : '');
+}
+function clearInput(kind){
+  if(kind==='image'){ imgPath=null; imgAspect=null; firstLoaded=false; $('#drop1').innerHTML=PLACEHOLDER.drop1; }
+  if(kind==='last'){ lastPath=null; $('#drop2').innerHTML=PLACEHOLDER.drop2; }
+  if(kind==='audio'){ audioPath=null; audioDur=0; audioOrigin=null; preview=null;
+                      $('#dropA').innerHTML=PLACEHOLDER.dropA; }
+  renderInputs(); recompute();
+}
+
+async function previewVoice(){
+  const text=$('#say').value.trim();
+  if(!text) return fail('Type what should be said first.');
+  if(!ttsInfo.up) return fail('Speech server is down — start it above, or use a recording.');
+  const btn=$('#tryVoice'); btn.innerHTML='<span class="spin"></span> synthesising…'; btn.disabled=true;
+  fail('');
+  try{
+    const r=await (await fetch('/api/say',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({text,voice:$('#voiceSel').value||null,language:$('#lang').value.trim()||null})})).json();
+    if(r.error) throw new Error(r.error);
+    preview={path:r.path,url:r.url,duration:r.duration,sig:saySig()};
+    audioPath=r.path; audioDur=r.duration; audioOrigin='preview';
+    renderInputs(); recompute();
+    btn.textContent='▶ Hear this voice'; btn.disabled=false;
+  }catch(e){
+    btn.textContent='▶ Hear this voice'; btn.disabled=false; fail('voice preview failed: '+e.message);
+  }
 }
 
 // ------------------------------------------------------------------- render
 $('#dice').onclick=()=>$('#seed').value=Math.floor(Math.random()*1e15);
 $('#preset').onchange=()=>{ const p=presetDefaults(); $('#refine_steps').value=p.refine_steps; $('#fps').value=p.fps; recompute(); };
 ['dur','aspect','fps','refine','refine_steps'].forEach(id=>$('#'+id).addEventListener('input',recompute));
-['say','aStart','aDur','lang'].forEach(id=>$('#'+id).addEventListener('input',recompute));
+['aStart','aDur'].forEach(id=>$('#'+id).addEventListener('input',recompute));
+// editing the speech invalidates a voice preview (it no longer matches the words)
+['say','voiceSel','lang'].forEach(id=>$('#'+id).addEventListener('input',()=>{
+  if(preview && preview.sig!==saySig()){
+    preview=null;
+    if(audioPath && !$('#dropA').dataset.file){ audioPath=null; audioDur=0; }
+  }
+  renderInputs(); recompute();
+}));
+$('#tryVoice').onclick=previewVoice;
 
 $('#go').onclick=async()=>{
   $('#err').textContent='';
@@ -428,10 +508,15 @@ $('#go').onclick=async()=>{
     megapixels:presetDefaults().megapixels,refine_steps:+$('#refine_steps').value||undefined};
   if(mode==='a2v'){
     if(srcKind==='say'){
-      body.say=$('#say').value.trim(); body.voice=$('#voiceSel').value||null;
-      body.language=$('#lang').value.trim()||null;
-      if(!body.say) return fail('Type what should be said, or switch to "Use my recording".');
-      if(!ttsInfo.up) return fail('The speech server is not running — start it above, or drop a recording.');
+      const text=$('#say').value.trim();
+      if(!text) return fail('Type what should be said, or switch to "Use my recording".');
+      if(preview && preview.sig===saySig()){
+        body.audio_path=preview.path;              // reuse the audio you already heard
+        body.audio_duration=preview.duration||undefined;
+      }else{
+        if(!ttsInfo.up) return fail('The speech server is not running — start it above, or drop a recording.');
+        body.say=text; body.voice=$('#voiceSel').value||null; body.language=$('#lang').value.trim()||null;
+      }
     }else{
       if(!audioPath) return fail('Drop an audio file, or switch to "Say this text".');
       body.audio_path=audioPath;
@@ -479,6 +564,13 @@ async function tick(){
 function esc(s){ return (s||'').replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
 function show(j){
   const u='/media?path='+encodeURIComponent(j.file);
+  const spec=(j.meta&&j.meta.spec)||{};
+  const used=[];
+  if(spec.image) used.push(`<div class="in"><img src="/media?path=${encodeURIComponent(spec.image)}"><div class="t"><b>Start frame</b></div></div>`);
+  if(spec.last_frame) used.push(`<div class="in"><img src="/media?path=${encodeURIComponent(spec.last_frame)}"><div class="t"><b>Last frame</b></div></div>`);
+  if(spec.audio_source) used.push(`<div class="in"><div class="t"><b>Voice</b>${j.frames}f</div><audio controls preload="metadata" src="/media?path=${encodeURIComponent(spec.audio_source)}"></audio></div>`);
+  $('#usedInputs').innerHTML = used.join('');
+  $('#usedInputs').style.display = used.length?'flex':'none';
   $('#player').innerHTML=`<video src="${u}" controls autoplay loop></video>`;
   const m=j.meta||{}, p=m.probe||{};
   $('#playerMeta').innerHTML=[
@@ -496,7 +588,12 @@ async function gallery_$$(){
     <div class="g" data-i="${i}">
       ${x.strip?`<img src="/media?path=${encodeURIComponent(x.strip)}" loading="lazy">`
                :`<div class="ph"></div>`}
-      <div><b>${esc(x.prompt||x.name)}</b>${x.w||'?'}×${x.h||'?'} · ${x.mib} MiB${x.audio?' · ♪':''} · ${esc(x.when)}</div>
+      <div><b>${esc(x.prompt||x.name)}</b>${x.w||'?'}×${x.h||'?'} · ${x.mib} MiB · ${esc(x.when)}
+        <span style="margin-top:4px;display:flex;gap:4px;flex-wrap:wrap">
+          ${x.image?`<img src="/media?path=${encodeURIComponent(x.image)}" style="width:34px;height:34px;object-fit:cover;border-radius:4px" title="start frame">`:''}
+          ${x.voice?`<audio controls preload="none" style="height:24px;width:150px" src="/media?path=${encodeURIComponent(x.voice)}" title="voice track"></audio>`:''}
+        </span>
+      </div>
     </div>`).join(''):'<div class="hint">nothing rendered yet</div>';
   $$('.g').forEach(el=>el.onclick=()=>{
     const x=gallery[+el.dataset.i];
@@ -508,7 +605,7 @@ async function gallery_$$(){
   });
 }
 
-status(); loadVoices(); gallery_$$(); setInterval(status,20000);
+status(); loadVoices(); gallery_$$(); renderInputs(); setInterval(status,20000);
 
 // deep link: /?mode=a2v opens the Voice tab (after the panels exist and voices loaded)
 const wantMode=new URLSearchParams(location.search).get('mode');
